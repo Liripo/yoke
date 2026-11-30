@@ -1,0 +1,7 @@
+{
+  "name": "Yoke",
+  "id": "dev.yoke.agent",
+  "version": "0.1.0",
+  "rust": ".",
+  "entry": "ui/App.tsx"
+}

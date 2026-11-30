@@ -1,0 +1,3 @@
+# Required by OpenHuman's native security module.
+[target.'cfg(all())']
+rustflags = ["--cfg", "polyval_force_soft"]
