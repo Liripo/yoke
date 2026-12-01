@@ -1,16 +1,26 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use openhuman_core::modules::security;
-use openhuman_embed::{
-    AgentProgress, AgentSpec, Provider, Runtime, RuntimeConfig, ServiceSet, StreamEvent,
-    ToolGroups, TurnOutcome, Workspace,
+use base64::{Engine, engine::general_purpose::STANDARD};
+use rig_core::{
+    Model,
+    completion::{
+        CompletionRequest, Usage, UsageTotals,
+        message::{
+            DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image,
+            ImageMediaType, Message, StopReason, ToolResultContent, UserContent,
+        },
+    },
+    providers::openai::{OpenAIConfig, responses_api::wire::Responses},
 };
-use tinyinference_llm::providers::openai::OpenAiModel;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
-use crate::permissions::protect_workspace_writes;
-use crate::permissions::{NonInteractiveApprovals, Permissions};
+use crate::conversation::approvals::ApprovalRelay;
+use crate::permissions::{InteractivePermissions, Permissions, ToolResult, ToolSet};
+
+const MAX_ITERATIONS: usize = 200;
+const PREAMBLE: &str = "You are Yoke, a coding agent. Use the supplied tools to work on the current project. Follow the user's instructions and respect the active permissions. Report refused or failed actions accurately.";
 
 pub struct AgentConfig {
     pub base_url: String,
@@ -20,8 +30,55 @@ pub struct AgentConfig {
 }
 
 pub struct Agent {
-    agent: openhuman_embed::Agent,
-    _runtime: Runtime,
+    model: Model<Responses>,
+    tools: ToolSet,
+    messages: Vec<Arc<Message>>,
+    reasoning: Option<ReasoningEffort>,
+    approvals: Option<(String, Arc<ApprovalRelay>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReasoningEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+pub(crate) struct Attachment {
+    pub bytes: Vec<u8>,
+    pub mime_type: &'static str,
+    pub name: String,
+}
+
+pub struct TurnOutcome {
+    pub reply: String,
+    pub usage: Option<Usage>,
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+}
+
+pub enum AgentProgress {
+    IterationStarted {
+        iteration: usize,
+        max_iterations: usize,
+    },
+    ToolCallStarted {
+        tool_name: String,
+    },
+    ToolCallCompleted {
+        tool_name: String,
+        success: bool,
+    },
 }
 
 impl Agent {
@@ -33,107 +90,235 @@ impl Agent {
         config: AgentConfig,
         permissions: Permissions,
     ) -> Result<Self> {
-        let work_dir = config
+        Self::new(config, permissions, None, None)
+    }
+
+    pub(crate) async fn start_interactive(
+        config: AgentConfig,
+        permissions: InteractivePermissions,
+        reasoning: Option<ReasoningEffort>,
+        id: &str,
+        approvals: Arc<ApprovalRelay>,
+    ) -> Result<Self> {
+        Self::new(
+            config,
+            permissions.scope(),
+            reasoning,
+            Some((id.to_owned(), approvals)),
+        )
+    }
+
+    fn new(
+        config: AgentConfig,
+        scope: Permissions,
+        reasoning: Option<ReasoningEffort>,
+        approvals: Option<(String, Arc<ApprovalRelay>)>,
+    ) -> Result<Self> {
+        let workspace = config
             .work_dir
             .canonicalize()
             .context("resolve working directory")?;
-        ensure!(work_dir.is_dir(), "working directory must be a directory");
-        let model = OpenAiModel::compatible(config.api_key, config.base_url, &config.model)
-            .with_responses_api_primary()
-            // The pinned Responses adapter leaves native tool calls in the raw response.
-            .with_native_tool_calling(false);
-        let provider = Provider::custom(Arc::new(model)).model(config.model);
-        let mut runtime_config = RuntimeConfig::default();
-        runtime_config.storage.url = Some("memory".into());
-        runtime_config.local_ai.runtime_enabled = false;
-        runtime_config.memory.conversations.enabled = false;
-        permissions.configure(&mut runtime_config);
-        let access = permissions.access(&work_dir);
-        let runtime = Runtime::builder()
-            .provider(provider)
-            .workspace(Workspace::Ephemeral)
-            .access(access.clone())
-            .config(runtime_config)
-            .services(ServiceSet::none())
-            .tool_groups(ToolGroups::advertised())
+        ensure!(workspace.is_dir(), "working directory must be a directory");
+        let http = rig_reqwest::reqwest::Client::builder()
+            .redirect(rig_reqwest::reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
             .build()
-            .await?;
-        let spec = AgentSpec::new("yoke")
-            .access(access)
-            .action_dir(work_dir.clone())
-            .definition(permissions.definition())
-            .approval_handler(Arc::new(NonInteractiveApprovals));
-        #[cfg(unix)]
-        let spec = protect_workspace_writes(spec, permissions, work_dir);
-        let agent = runtime.agent(spec)?;
-
-        // The detector's short deadline includes a lazy module download on cold starts.
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            security::ensure_loaded(agent.config()),
-        )
-        .await
-        .context("加载 TinySecurity 安全模块超时，请检查网络后重试")?
-        .context("加载 TinySecurity 安全模块失败")?;
-
+            .context("create model transport")?;
+        let model = OpenAIConfig::new(config.api_key)
+            .with_base_url(config.base_url)
+            .connect(rig_reqwest::ReqwestClient::from(http))
+            .responses(config.model);
         Ok(Self {
-            agent,
-            _runtime: runtime,
+            model,
+            tools: ToolSet::new(scope, workspace, approvals.is_some())
+                .context("open workspace tools")?,
+            messages: Vec::new(),
+            reasoning,
+            approvals,
         })
     }
 
-    pub async fn run(&self, prompt: &str) -> Result<String> {
+    pub async fn run(&mut self, prompt: &str) -> Result<String> {
         Ok(self.run_turn(prompt, None).await?.reply)
     }
 
-    pub async fn conversation_turn(
-        &self,
-        prompt: &str,
-        session_id: Option<&str>,
-        history: &[(String, String)],
-    ) -> Result<TurnOutcome> {
-        let mut turn = self.agent.turn(prompt);
-        if let Some(id) = session_id {
-            turn = turn.session(id);
-        } else if !history.is_empty() {
-            turn = turn.seed(history.to_vec());
-        }
-        Ok(turn.send().await?)
-    }
-
     pub async fn run_turn(
-        &self,
+        &mut self,
         prompt: &str,
         on_progress: Option<fn(AgentProgress)>,
     ) -> Result<TurnOutcome> {
-        let turn = self.agent.turn(prompt);
-        let Some(on_progress) = on_progress else {
-            return Ok(turn.send().await?);
-        };
-        let mut stream = turn.stream();
-        while let Some(event) = stream.recv().await {
-            match event {
-                StreamEvent::Progress(progress) => on_progress(progress),
-                StreamEvent::Finished(outcome) => return Ok(outcome?),
+        self.complete(
+            Message::user(prompt),
+            &[],
+            CancellationToken::new(),
+            on_progress,
+        )
+        .await?
+        .context("model turn cancelled")
+    }
+
+    pub(crate) async fn conversation_turn(
+        &mut self,
+        prompt: &str,
+        seed: &[(String, String)],
+        attachments: Vec<Attachment>,
+        cancellation: CancellationToken,
+    ) -> Result<Option<TurnOutcome>> {
+        let mut content = vec![UserContent::text(prompt)];
+        for attachment in attachments {
+            content.push(UserContent::text(format!("附件：{}", attachment.name)));
+            match attachment.mime_type {
+                "application/pdf" => content.push(UserContent::Document(DocumentContent {
+                    data: DocumentData::File(DocumentSourceKind::Base64(
+                        STANDARD.encode(attachment.bytes),
+                    )),
+                    media_type: Some(DocumentMediaType::PDF),
+                    additional_params: None,
+                })),
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
+                    let media_type = match attachment.mime_type {
+                        "image/png" => ImageMediaType::PNG,
+                        "image/jpeg" => ImageMediaType::JPEG,
+                        "image/gif" => ImageMediaType::GIF,
+                        _ => ImageMediaType::WEBP,
+                    };
+                    content.push(UserContent::Image(Image {
+                        data: DocumentSourceKind::Base64(STANDARD.encode(attachment.bytes)),
+                        media_type: Some(media_type),
+                        ..Image::default()
+                    }));
+                }
+                _ => content.push(UserContent::text(
+                    String::from_utf8(attachment.bytes)
+                        .context("附件必须为 UTF-8 文本")?
+                        .chars()
+                        .take(50_000)
+                        .collect::<String>(),
+                )),
             }
         }
-        bail!("agent stream ended without a result")
+        self.complete(Message::User { content }, seed, cancellation, None)
+            .await
+    }
+
+    async fn complete(
+        &mut self,
+        input: Message,
+        seed: &[(String, String)],
+        cancellation: CancellationToken,
+        on_progress: Option<fn(AgentProgress)>,
+    ) -> Result<Option<TurnOutcome>> {
+        let mut messages = self.messages.clone();
+        if messages.is_empty() {
+            messages.extend(seed.iter().map(|(role, text)| {
+                Arc::new(if role == "assistant" {
+                    Message::assistant(text)
+                } else {
+                    Message::user(text)
+                })
+            }));
+        }
+        messages.push(Arc::new(input));
+        let definitions = self.tools.definitions();
+        let mut totals = UsageTotals::default();
+        let mut params = json!({"store": false});
+        if let Some(reasoning) = self.reasoning {
+            params["reasoning"] = json!({"effort": reasoning.as_str()});
+        }
+
+        for iteration in 1..=MAX_ITERATIONS {
+            if let Some(progress) = on_progress {
+                progress(AgentProgress::IterationStarted {
+                    iteration,
+                    max_iterations: MAX_ITERATIONS,
+                });
+            }
+            let (last, history) = messages.split_last().expect("a turn starts with input");
+            let request = CompletionRequest::new(last.as_ref().clone())
+                .preamble(PREAMBLE)
+                .messages(history.iter().cloned())
+                .tools(definitions.clone())
+                .additional_params(params.clone());
+            let stream = self.model.stream(request).map_err(provider_error)?;
+            let response = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Ok(None),
+                response = tokio::time::timeout(Duration::from_secs(180), stream.finish()) => {
+                    response.context("模型服务回复超时，请重试。")?.map_err(provider_error)?
+                }
+            };
+            ensure!(!response.stop().is_failure(), "模型服务未能完成回复。");
+            totals.record(&response.usage);
+            let context_tokens = response.usage.context_tokens();
+            let message = response.message().context("模型服务返回空回复")?;
+            messages.push(Arc::new(message));
+
+            let mut results = Vec::new();
+            for call in response.tool_calls() {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let tool_name = call.function.name.to_string();
+                if let Some(progress) = on_progress {
+                    progress(AgentProgress::ToolCallStarted {
+                        tool_name: tool_name.clone(),
+                    });
+                }
+                let approval = self
+                    .approvals
+                    .as_ref()
+                    .map(|(id, relay)| (id.as_str(), relay.as_ref()));
+                let result = if matches!(response.stop(), StopReason::Length)
+                    || call.function.invalid_arguments.is_some()
+                {
+                    ToolResult::error("Incomplete tool arguments. Submit a complete call.")
+                } else {
+                    self.tools
+                        .call(
+                            &tool_name,
+                            serde_json::Value::Object(call.function.arguments.clone()),
+                            approval,
+                            &cancellation,
+                        )
+                        .await
+                };
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                if let Some(progress) = on_progress {
+                    progress(AgentProgress::ToolCallCompleted {
+                        tool_name,
+                        success: !result.is_error,
+                    });
+                }
+                let is_error = result.is_error;
+                let mut answer = call.result(vec![ToolResultContent::text(result.text())]);
+                answer.is_error = is_error;
+                results.push(answer);
+            }
+            if results.is_empty() {
+                let reply = response.text();
+                ensure!(!reply.trim().is_empty(), "模型服务返回空回复。");
+                self.messages = messages;
+                let usage = (totals.tokens.input_tokens.is_some()
+                    || totals.tokens.output_tokens.is_some())
+                .then_some(totals.tokens);
+                return Ok(Some(TurnOutcome {
+                    reply,
+                    usage,
+                    context_tokens,
+                    context_window: None,
+                }));
+            }
+            messages.push(Arc::new(Message::tool_results(results)));
+        }
+        bail!("Reached the tool-call limit ({MAX_ITERATIONS}).")
     }
 }
 
-pub fn turn_error(error: anyhow::Error, hint: &str) -> anyhow::Error {
-    use openhuman_embed::CoreError;
-    match error.downcast_ref::<CoreError>() {
-        Some(CoreError::Rpc { message, .. } | CoreError::Domain { message, .. }) => {
-            match message.as_str() {
-                "Prompt flagged for security review and was not processed. Please rephrase clearly."
-                | "Prompt blocked by security policy. Please rephrase without instruction overrides or exfiltration requests." =>
-                {
-                    anyhow::anyhow!("消息在安全检查阶段被拦下，尚未发送给模型。{hint}")
-                }
-                _ => anyhow::anyhow!("{message}"),
-            }
-        }
-        _ => error.context("run yoke agent"),
-    }
+fn provider_error(error: rig_core::error::ProviderError) -> anyhow::Error {
+    anyhow::anyhow!(
+        "模型服务请求失败（{:?}）。请检查 Provider 配置和 Responses API 支持。",
+        error.kind()
+    )
 }

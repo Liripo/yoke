@@ -1,3 +1,4 @@
-# Required by OpenHuman's native security module.
-[target.'cfg(all())']
-rustflags = ["--cfg", "polyval_force_soft"]
+[alias]
+cli = "run --features tui-dev -- --dev"
+gui = "run --features gui-dev -- gui --dev"
+editor-types = "run --features editor-types --example nsh_editor_types"

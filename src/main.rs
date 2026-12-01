@@ -1,4 +1,7 @@
+mod gui;
 mod tui;
+#[cfg(any(feature = "tui-dev", all(target_os = "macos", feature = "gui-dev")))]
+mod ui_dev;
 
 use std::{
     env,
@@ -9,18 +12,21 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
-use openhuman_embed::{AgentProgress, process};
 use serde_json::json;
 use url::Url;
 use yoke::{
-    agent::{Agent, turn_error},
+    agent::{Agent, AgentProgress},
     config::load_provider_config,
     permissions::Permissions,
 };
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, args_conflicts_with_subcommands = true)]
 struct Cli {
+    /// Hot-reload TUI TSX from the Yoke checkout. Requires the tui-dev feature.
+    #[arg(long)]
+    dev: bool,
+
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -29,6 +35,12 @@ struct Cli {
 enum Command {
     /// Run one agent turn and print its reply.
     Exec(ExecArgs),
+    /// Open the macOS desktop app. Requires a build with the gui feature.
+    Gui {
+        /// Hot-reload desktop TSX from the Yoke checkout. Requires the gui-dev feature.
+        #[arg(long)]
+        dev: bool,
+    },
 }
 
 #[derive(Args)]
@@ -52,7 +64,7 @@ struct ExecArgs {
     #[arg(long, value_enum, default_value = "read-only")]
     permissions: Permissions,
 
-    /// Print provider, security checks, and turn progress to stderr.
+    /// Print provider and turn progress to stderr.
     #[arg(short, long)]
     verbose: bool,
 
@@ -62,9 +74,16 @@ struct ExecArgs {
 }
 
 fn main() -> ExitCode {
-    let result = match Cli::parse().command {
+    #[cfg(windows)]
+    if env::args_os().nth(1).as_deref() == Some(workbench_appcontainer::FLAG.as_ref()) {
+        std::process::exit(workbench_appcontainer::launch());
+    }
+
+    let cli = Cli::parse();
+    let result = match cli.command {
         Some(Command::Exec(args)) => exec(args),
-        None => tui::run(),
+        Some(Command::Gui { dev }) => gui::run(dev),
+        None => tui::run(cli.dev),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -105,7 +124,6 @@ fn exec(args: ExecArgs) -> Result<()> {
     let (config, provider) = load_provider_config(args.provider, args.model, work_dir)?;
     let model = config.model.clone();
     if args.verbose {
-        enable_security_diagnostics()?;
         let origin = Url::parse(&config.base_url)
             .map(|url| url.origin().ascii_serialization())
             .unwrap_or_else(|_| "<invalid URL>".into());
@@ -116,23 +134,17 @@ fn exec(args: ExecArgs) -> Result<()> {
         );
     }
 
-    let runtime = process::tokio_runtime().context("start worker runtime")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("start worker runtime")?;
     let on_progress = args.verbose.then_some(print_progress as fn(AgentProgress));
-    let run = runtime.spawn(async move {
-        let agent = Agent::start_with_permissions(config, args.permissions)
+    let outcome = runtime.block_on(async move {
+        let mut agent = Agent::start_with_permissions(config, args.permissions)
             .await
             .context("start yoke agent")?;
-        let hint = if args.verbose {
-            ""
-        } else {
-            " 加上 --verbose 可查看筛查原因。"
-        };
-        agent
-            .run_turn(&prompt, on_progress)
-            .await
-            .map_err(|err| turn_error(err, hint))
-    });
-    let outcome = runtime.block_on(run).context("join agent worker")??;
+        agent.run_turn(&prompt, on_progress).await
+    })?;
     let output = if args.json {
         let usage = outcome.usage.map(|usage| {
             json!({
@@ -153,40 +165,6 @@ fn exec(args: ExecArgs) -> Result<()> {
     }
 }
 
-fn enable_security_diagnostics() -> Result<()> {
-    use tracing_subscriber::{filter::filter_fn, fmt, prelude::*};
-
-    let security = fmt::layer()
-        .without_time()
-        .with_level(false)
-        .with_target(false)
-        .with_writer(io::stderr)
-        .fmt_fields(fmt::format::debug_fn(|out, field, value| {
-            match field.name() {
-                "verdict" => write!(out, "yoke: prompt security check={value:?}"),
-                "reasons" => {
-                    let reasons = format!("{value:?}");
-                    match reasons.as_str() {
-                        "screen.unavailable" => write!(out, " [screen.unavailable] 安全扫描模块不可用。请检查 TinySecurity 模块能否加载，然后重试。"),
-                        "screen.timeout" => write!(out, " [screen.timeout] 安全扫描超时，请重试。"),
-                        "input.oversized" => write!(out, " [input.oversized] 输入超过安全扫描的长度限制，请分段发送。"),
-                        "" => Ok(()),
-                        _ => write!(out, " reasons=[{reasons}]"),
-                    }
-                }
-                _ => Ok(()),
-            }
-        }))
-        .with_filter(filter_fn(|event| {
-            event.target() == "openhuman_core::security::prompt_injection::detector"
-                && event.fields().field("reasons").is_some()
-        }));
-    tracing_subscriber::registry()
-        .with(security)
-        .try_init()
-        .context("enable verbose security diagnostics")
-}
-
 fn print_progress(progress: AgentProgress) {
     match progress {
         AgentProgress::IterationStarted {
@@ -199,6 +177,5 @@ fn print_progress(progress: AgentProgress) {
         AgentProgress::ToolCallCompleted {
             tool_name, success, ..
         } => eprintln!("yoke: tool {tool_name:?} finished (success={success})"),
-        _ => {}
     }
 }

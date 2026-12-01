@@ -33,45 +33,59 @@ def responses_server(requests, cli):
             prompt = json.dumps(body.get("input", []), ensure_ascii=False)
             auth = self.headers.get("Authorization")
             credential = next((name for name, key in KEYS.items() if auth == f"Bearer {key}"), None)
+            tool_results = [
+                item for item in body.get("input", [])
+                if isinstance(item, dict) and item.get("type") == "function_call_output"
+            ]
             request = {
                 "path": self.path, "model": model, "credential": credential, "store": body.get("store"),
                 "responses_stream": body.get("stream") is True and "input" in body and "messages" not in body,
                 "prompt_received": PROMPT in prompt, "fixture_read": FILE_TEXT in prompt,
-                "tool_results": prompt if "<tool_result" in prompt else None,
+                "tool_results": json.dumps(tool_results, ensure_ascii=False) if tool_results else None,
             }
             requests.append(request)
             if not self.path.endswith("/responses") or not request["responses_stream"]:
                 self.send_error(400, "expected a streaming Responses request")
                 return
 
-            reply = REPLY
-            if cli.tool_call is not None:
-                reply = f"<tool_call>{json.dumps(cli.tool_call)}</tool_call>"
-                cli.tool_call = None
+            call, cli.tool_call = cli.tool_call, None
             if READ_PROMPT in prompt and not request["fixture_read"]:
                 call = {"name": "file_read", "arguments": {"path": "fixture.txt"}}
-                reply = f"<tool_call>{json.dumps(call)}</tool_call>"
-            item_id = "msg_yoke_verify"
-            part = {"type": "output_text", "text": reply, "annotations": []}
-            item = {"id": item_id, "type": "message", "status": "completed", "role": "assistant", "content": [part]}
+            sequence = len(requests)
+            if call:
+                args = json.dumps(call["arguments"], ensure_ascii=False)
+                item = {"id": f"fc_{sequence}", "type": "function_call", "status": "completed",
+                        "name": call["name"], "call_id": f"call_{sequence}", "arguments": args}
+                events = [
+                    ("response.output_item.added", {"output_index": 0, "item": {**item, "status": "in_progress", "arguments": ""}}),
+                    ("response.function_call_arguments.delta", {"output_index": 0, "item_id": item["id"], "content_index": 0, "delta": args}),
+                    ("response.output_item.done", {"output_index": 0, "item": item}),
+                ]
+            else:
+                item_id = f"msg_{sequence}"
+                part = {"type": "output_text", "text": REPLY, "annotations": [], "logprobs": []}
+                item = {"id": item_id, "type": "message", "status": "completed", "role": "assistant", "content": [part]}
+                text_event = {"output_index": 0, "content_index": 0, "item_id": item_id}
+                events = [
+                    ("response.output_item.added", {"output_index": 0, "item": {**item, "status": "in_progress", "content": []}}),
+                    ("response.output_text.delta", {**text_event, "delta": REPLY}),
+                    ("response.output_item.done", {"output_index": 0, "item": item}),
+                ]
             response = {
-                "id": "resp_yoke_verify", "object": "response", "status": "completed", "model": model,
+                "id": f"resp_{sequence}", "object": "response", "created_at": 0,
+                "status": "completed", "model": model, "tools": [],
                 "output": [item], "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
             }
-            text_event = {"output_index": 0, "content_index": 0, "item_id": item_id}
-            events = [
-                ("response.output_item.added", {"output_index": 0, "item": {**item, "content": []}}),
-                ("response.output_text.delta", {**text_event, "delta": reply}),
-                ("response.output_text.done", {**text_event, "text": reply}),
-                ("response.output_item.done", {"output_index": 0, "item": item}),
-                ("response.completed", {"response": response}),
-            ]
+            events.insert(0, ("response.created", {
+                "response": {**response, "status": "in_progress", "output": [], "usage": None},
+            }))
+            events.append(("response.completed", {"response": response}))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             for index, (event, data) in enumerate(events):
                 payload = {"type": event, "sequence_number": index, **data}
-                self.wfile.write(f"event: {event}\ndata: {json.dumps(payload)}\n".encode())
+                self.wfile.write(f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode())
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -97,10 +111,8 @@ class Cli:
         tmp = scratch / "tmp"
         tmp.mkdir()
         self.env = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT", "LANG", "LC_ALL") if name in os.environ}
-        if bundle := os.environ.get("OPENHUMAN_BUNDLED_MODULES"):
-            self.env["OPENHUMAN_BUNDLED_MODULES"] = str(Path(bundle).resolve())
-            self.env.update(HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
-                            NO_PROXY="127.0.0.1,localhost")
+        self.env.update(HTTP_PROXY="http://127.0.0.1:1", HTTPS_PROXY="http://127.0.0.1:1",
+                        NO_PROXY="127.0.0.1,localhost")
         self.env.update(HOME=str(user_dir), USERPROFILE=str(user_dir), TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
 
     def run(self, name, *args, stdin="", env=None):

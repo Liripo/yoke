@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="Yoke">
+  <defs>
+    <path id="letter" d="M55 67h26c2 0 4 1 5 2l42 42 42-42c1-1 3-2 5-2h26c2 0 3 2 1 4l-58 58v54c0 3-2 5-5 5h-22c-3 0-5-2-5-5v-54L54 71c-2-2-1-4 1-4Z"/>
+    <clipPath id="letter-edge">
+      <use href="#letter"/>
+    </clipPath>
+  </defs>
+  <rect x="24" y="24" width="208" height="208" rx="49" fill="#FFFFFF"/>
+  <use href="#letter" fill="#262320"/>
+  <g clip-path="url(#letter-edge)">
+    <path fill="#A95334" d="M130 92l19 19-7 7 14 14 59-57V56h-61Z"/>
+    <path fill="none" stroke="#FFFFFF" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" d="m130 92 19 19-7 7 14 14"/>
+  </g>
+</svg>

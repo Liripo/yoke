@@ -1,10 +1,42 @@
-use async_trait::async_trait;
+mod file_tools;
+mod files;
+mod shell;
+
+use std::{io, path::PathBuf, sync::Arc};
+
 use clap::ValueEnum;
-use openhuman_embed::config::SecurityMode;
-use openhuman_embed::{
-    Access, AgentDefinitionSpec, ApprovalDecision, ApprovalHandler, PendingApproval, RuntimeConfig,
-    SandboxModeSpec, TrustedAccess,
-};
+use rig_core::completion::ToolDefinition;
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::conversation::approvals::ApprovalRelay;
+use file_tools::FileTool;
+use files::WorkspaceFiles;
+
+pub(crate) struct ToolResult {
+    text: String,
+    pub(crate) is_error: bool,
+}
+
+impl ToolResult {
+    pub(crate) fn success(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: false,
+        }
+    }
+
+    pub(crate) fn error(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_error: true,
+        }
+    }
+
+    pub(crate) fn text(self) -> String {
+        self.text
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum Permissions {
@@ -14,120 +46,84 @@ pub enum Permissions {
     FullAccess,
 }
 
-impl Permissions {
-    pub fn configure(self, config: &mut RuntimeConfig) {
-        config.security.mode = SecurityMode::Enforce;
-        config.autonomy.enabled = true;
-        config.autonomy.workspace_only = self != Self::FullAccess;
-        config.sandbox.enabled = Some(true);
-    }
+pub(crate) struct ToolSet {
+    files: Arc<WorkspaceFiles>,
+    file_tools: &'static [FileTool],
+    shell: Option<shell::Shell>,
+}
 
-    pub fn access(self, work_dir: &std::path::Path) -> Access {
-        match self {
-            Self::ReadOnly => Access::readonly().approval_gate(false),
-            Self::WorkspaceWrite => Access::full(),
-            Self::FullAccess => {
-                let access = Access::full();
-                match work_dir.ancestors().last() {
-                    Some(root) => access.trust(root.to_string_lossy(), TrustedAccess::ReadWrite),
-                    None => access,
-                }
+impl ToolSet {
+    pub(crate) fn new(
+        scope: Permissions,
+        workspace: PathBuf,
+        interactive: bool,
+    ) -> io::Result<Self> {
+        let workspace = Arc::new(workspace);
+        let shell = match scope {
+            Permissions::FullAccess => Some(shell::Shell::new(workspace.clone(), false)),
+            Permissions::WorkspaceWrite if interactive => {
+                Some(shell::Shell::new(workspace.clone(), true))
             }
+            _ => None,
+        };
+        Ok(Self {
+            files: Arc::new(WorkspaceFiles::new((*workspace).clone(), scope)?),
+            file_tools: FileTool::allowed(scope),
+            shell,
+        })
+    }
+
+    pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut definitions: Vec<_> = self
+            .file_tools
+            .iter()
+            .map(|tool| tool.definition())
+            .collect();
+        if let Some(shell) = &self.shell {
+            definitions.push(shell.definition());
         }
+        definitions
     }
 
-    pub fn definition(self) -> AgentDefinitionSpec {
-        let sandbox = match self {
-            Self::ReadOnly => SandboxModeSpec::ReadOnly,
-            Self::WorkspaceWrite => SandboxModeSpec::Sandboxed,
-            Self::FullAccess => SandboxModeSpec::None,
-        };
-        AgentDefinitionSpec::new().sandbox(sandbox)
-    }
-}
-
-pub struct NonInteractiveApprovals;
-
-#[async_trait]
-impl ApprovalHandler for NonInteractiveApprovals {
-    async fn decide(&self, _request: &PendingApproval) -> ApprovalDecision {
-        ApprovalDecision::Deny
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn protect_workspace_writes(
-    spec: openhuman_embed::AgentSpec,
-    permissions: Permissions,
-    work_dir: std::path::PathBuf,
-) -> openhuman_embed::AgentSpec {
-    use openhuman_embed::seams::ToolHookDecision;
-
-    if permissions != Permissions::WorkspaceWrite {
-        return spec;
-    }
-
-    spec.can_use_tool(move |call| {
-        let cwd = call.cwd.as_deref().unwrap_or(&work_dir);
-        let decision = match check_write_targets(cwd, call) {
-            Ok(()) => ToolHookDecision::default(),
-            Err(error) => ToolHookDecision::deny(error.to_string()),
-        };
-        Box::pin(std::future::ready(decision))
-    })
-}
-
-#[cfg(unix)]
-fn check_write_targets(
-    work_dir: &std::path::Path,
-    call: &openhuman_embed::seams::ToolHookContext,
-) -> anyhow::Result<()> {
-    use std::{fs, os::unix::fs::MetadataExt};
-
-    let check = |path: &str| {
-        let target = work_dir.join(openhuman_core::config::expand_tilde(path));
-        if let Ok(resolved) = target.canonicalize()
-            && resolved.starts_with(work_dir)
+    pub(crate) async fn call(
+        &self,
+        name: &str,
+        arguments: Value,
+        approval: Option<(&str, &ApprovalRelay)>,
+        cancellation: &CancellationToken,
+    ) -> ToolResult {
+        if cancellation.is_cancelled() {
+            return ToolResult::error("Tool call cancelled.");
+        }
+        if name == "shell"
+            && let Some(shell) = &self.shell
         {
-            let metadata = fs::metadata(resolved)?;
-            anyhow::ensure!(
-                !metadata.is_file() || metadata.nlink() == 1,
-                "Refusing to update a hard-linked file in workspace-write mode"
-            );
+            return shell.call(arguments, approval, cancellation).await;
         }
-        Ok(())
-    };
-
-    let path = call.arguments.get("path").and_then(|value| value.as_str());
-    match call.tool_name.as_str() {
-        "file_write" | "edit" => {
-            if let Some(path) = path {
-                check(path)?;
-            }
+        match self.file_tools.iter().find(|tool| tool.name() == name) {
+            Some(tool) => tool.call(self.files.clone(), arguments).await,
+            None => ToolResult::error(format!(
+                "Tool {name:?} is blocked by the active permissions."
+            )),
         }
-        "apply_patch" => {
-            if let Some(edits) = call
-                .arguments
-                .get("edits")
-                .and_then(|value| value.as_array())
-            {
-                for edit in edits {
-                    if let Some(path) = edit.get("path").and_then(|value| value.as_str()).or(path) {
-                        check(path)?;
-                    }
-                }
-            }
-        }
-        "csv_export" => {
-            if let Some(filename) = call
-                .arguments
-                .get("filename")
-                .and_then(|value| value.as_str())
-            {
-                check(&format!("exports/{filename}"))?;
-            }
-        }
-        _ => {}
     }
-    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum InteractivePermissions {
+    #[default]
+    Ask,
+    ApproveForMe,
+    FullAccess,
+    ReadOnly,
+}
+
+impl InteractivePermissions {
+    pub(crate) fn scope(self) -> Permissions {
+        match self {
+            Self::Ask | Self::ApproveForMe => Permissions::WorkspaceWrite,
+            Self::FullAccess => Permissions::FullAccess,
+            Self::ReadOnly => Permissions::ReadOnly,
+        }
+    }
 }

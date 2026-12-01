@@ -1,0 +1,38 @@
+(version 1)
+; System allowances follow Codex's seatbelt_read_only_platform_defaults.sbpl.
+(deny default)
+(allow process-fork process-exec)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow file-read-metadata file-test-existence)
+(allow file-read* (literal "/"))
+(allow file-read* file-test-existence file-map-executable
+    (subpath (param "PROJECT"))
+    (subpath (param "SCRATCH"))
+    (subpath "/System")
+    (subpath "/usr")
+    (subpath "/bin")
+    (subpath "/sbin")
+    (subpath "/Library/Apple/System")
+    (subpath "/private/etc")
+    (subpath "/opt/homebrew")
+    (literal "/dev/null")
+    (literal "/dev/urandom"))
+(allow system-mac-syscall (mac-policy-name "vnguard"))
+(allow system-mac-syscall
+    (require-all (mac-policy-name "Sandbox") (mac-syscall-number 67)))
+(allow mach-lookup
+    (global-name "com.apple.bsd.dirhelper")
+    (global-name "com.apple.logd")
+    (global-name "com.apple.secinitd")
+    (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow file-write*
+    (subpath (param "PROJECT"))
+    (subpath (param "SCRATCH"))
+    (literal "/dev/null"))
+(deny file-write* (literal (param "PROJECT")))
+(deny file-write*
+    (regex #"/[.]([gG][iI][tT]|[aA][gG][eE][nN][tT][sS]|[cC][oO][dD][eE][xX]|[yY][oO][kK][eE])(/|$)"))
+(deny file-read* (regex #"/[.][yY][oO][kK][eE](/|$)"))
+(deny file-link)

@@ -1,0 +1,54 @@
+# Yoke 开发命令
+
+以下命令从 Yoke 仓库根目录运行。
+
+## 从源码启动
+
+| 场景 | 命令 |
+| --- | --- |
+| 启动 TUI 热更新 | `cargo cli` |
+| 启动 macOS 桌面热更新 | `cargo gui` |
+
+在 TUI 热更新模式下，保存 `ui/App.tsx` 后，NSH 会更新当前终端界面。构建错误会显示在终端中，修正后再次保存即可。
+
+在桌面热更新模式下，保存 `ui/desktop/` 中的 TSX 后，NSH 会更新当前窗口。
+
+开发服务器监听本机回环地址，随 TUI 或桌面窗口退出。修改 Rust 代码后，重新运行启动命令。
+
+## 检查和构建
+
+| 场景 | 命令 |
+| --- | --- |
+| 检查 Rust 格式 | `cargo fmt --all -- --check` |
+| 检查默认构建 | `cargo check` |
+| 运行 Rust 测试 | `cargo test` |
+| 构建 CLI/TUI 调试版 | `cargo build --bin yoke` |
+
+改动 CLI 行为或 TUI 交互后，按 [验证指南](AGENTS.md#验证改动) 运行对应的回归用例。
+
+## 本地打包 macOS 版本
+
+在仓库根目录构建并打包两个版本。打包脚本从二进制读取版本号，将产物和各自的 `.sha256` 写到 `dist/`。
+
+```sh
+cargo build --locked --release --bin yoke
+bash scripts/package-macos.sh cli target/release/yoke
+
+cargo build --locked --release --features gui --bin yoke-desktop
+bash scripts/package-macos.sh gui target/release/yoke-desktop
+```
+
+以 Apple Silicon 上的 `0.1.0` 为例，解压 `yoke-cli-0.1.0-aarch64-apple-darwin.tar.gz` 后运行 `./yoke`。安装桌面版时，双击 `Yoke_0.1.0_aarch64.dmg`，把 `Yoke.app` 拖到同一窗口里的「应用程序」。
+
+## 持续集成与发布
+
+PR 会在 macOS arm64 上检查、测试并构建 CLI/TUI 和 GUI 两个版本。macOS 和 Linux 会验证 Responses 工具调用及 TUI 审批。Windows x64 运行 `cargo check --locked --all-targets`。
+
+在包含 [工作流](.github/workflows/ci.yml) 的提交上创建版本标签，再推送该标签。
+
+```sh
+git tag v0.1.0
+git push origin refs/tags/v0.1.0
+```
+
+推送 `v*` 标签后，Actions 使用同一脚本打包 macOS arm64 版，并把 CLI/TUI 压缩包、桌面磁盘映像及各自的 `.sha256` 上传到 GitHub Release。桌面应用目前使用临时签名，Developer ID 签名和 Apple 公证需要发布证书。

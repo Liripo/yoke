@@ -1,47 +1,283 @@
-use std::env;
+pub(crate) mod approvals;
+mod attachments;
+mod file_picker;
+mod model_cache;
+mod sessions;
+
+use std::{
+    env,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 use clap::ValueEnum;
-use nsh_core::prelude::{Instance, class};
-use openhuman_embed::process;
+use nsh_core::prelude::{Callback, Instance, JsObject, class};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, turn_error};
-use crate::config::load_agent_config;
-use crate::permissions::Permissions;
+use crate::agent::{Agent, Attachment, ReasoningEffort};
+use crate::config::{
+    ModelCatalog, ProviderSettings, config_revision, load_agent_config,
+    load_draft_model_listing_config, load_model_catalog, load_provider_config,
+    load_provider_settings, load_top_level_config, save_default_model, save_provider,
+};
+use crate::permissions::InteractivePermissions;
 use crate::skills::{self, SkillSummary};
+
+use approvals::{ActivityGuard, ApprovalPrompt, ApprovalRelay};
+use model_cache::ModelDiscovery;
+use sessions::{
+    Exchange, OpenedSession, ProjectCatalog, RecentSession, SessionStore, SessionSummary,
+    Transcript,
+};
+
+fn launch_directory() -> std::io::Result<PathBuf> {
+    env::current_dir().and_then(|cwd| cwd.canonicalize())
+}
 
 #[derive(PartialEq, Eq)]
 struct Settings {
     model: Option<String>,
-    permissions: Permissions,
+    provider: Option<String>,
+    permissions: InteractivePermissions,
+    reasoning: Option<ReasoningEffort>,
+    config_revision: u64,
 }
 
-struct Request {
-    settings: Settings,
+struct Prompt {
+    text: String,
+    display: String,
     skill: Option<String>,
-    prompt: String,
-    reply: oneshot::Sender<Result<String>>,
+    attachments: Vec<String>,
 }
 
-/// A conversation confined to this instance and its working directory.
+#[derive(JsObject)]
+pub struct Project {
+    pub path: String,
+    pub name: String,
+    pub display_path: String,
+}
+
+impl Project {
+    fn for_directory(directory: &Path) -> Self {
+        let path = directory.to_string_lossy().into_owned();
+        Self {
+            name: directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.clone()),
+            display_path: crate::config::display_path(directory),
+            path,
+        }
+    }
+}
+
+#[derive(JsObject)]
+pub struct AttachmentFile {
+    pub path: String,
+    pub name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize, JsObject)]
+pub struct ContextUsage {
+    pub used_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[prop(skip_none)]
+    pub window_tokens: Option<u64>,
+}
+
+struct InferredReply {
+    text: String,
+    context: Option<ContextUsage>,
+}
+
+#[derive(Default, JsObject)]
+pub struct TurnResult {
+    #[prop(skip_none)]
+    pub reply: Option<String>,
+    #[prop(skip_none)]
+    pub warning: Option<String>,
+    #[prop(skip_none)]
+    pub session_id: Option<String>,
+    #[prop(skip_none)]
+    pub context: Option<ContextUsage>,
+}
+
+enum Request {
+    Send {
+        settings: Settings,
+        prompt: Prompt,
+        cancellation: CancellationToken,
+        activity: ActivityGuard,
+        reply: oneshot::Sender<Result<TurnResult>>,
+    },
+    List {
+        reply: oneshot::Sender<Result<Vec<SessionSummary>>>,
+    },
+    Open {
+        id: Option<String>,
+        activity: ActivityGuard,
+        reply: oneshot::Sender<Result<OpenedSession>>,
+    },
+}
+
+/// An interactive conversation tied to its working directory.
 #[class]
 pub struct Conversation {
     runtime: Option<Runtime>,
+    directory: PathBuf,
     requests: mpsc::Sender<Request>,
+    approvals: Arc<ApprovalRelay>,
 }
 
 #[class]
 impl Conversation {
-    pub fn new() -> Result<Self, String> {
-        let runtime = process::tokio_runtime().map_err(|e| e.to_string())?;
+    pub fn new(directory: Option<String>, adding: Option<bool>) -> Result<Self, String> {
+        let explicit = directory.is_some();
+        let directory = match directory {
+            Some(directory) => {
+                let directory = PathBuf::from(directory)
+                    .canonicalize()
+                    .map_err(|err| format!("无法打开项目文件夹。{err}"))?;
+                if !directory.is_dir() {
+                    return Err("请选择项目文件夹。".into());
+                }
+                if directory.to_str().is_none() {
+                    return Err("项目文件夹路径必须为有效的 UTF-8。".into());
+                }
+                directory
+            }
+            None => launch_directory().map_err(|err| format!("无法解析当前工作目录。{err}"))?,
+        };
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        if explicit {
+            SessionStore::for_workspace(&directory)
+                .and_then(|store| store.register_project(adding.unwrap_or(false)))
+                .map_err(|err| format!("无法保存项目。{err:#}"))?;
+        }
         let (requests, inbox) = mpsc::channel(1);
-        runtime.spawn(run_session(inbox));
+        let approvals = Arc::new(ApprovalRelay::default());
+        runtime.spawn(run_session(directory.clone(), inbox, approvals.clone()));
         Ok(Self {
             runtime: Some(runtime),
+            directory,
             requests,
+            approvals,
         })
+    }
+
+    pub fn project(&self) -> Project {
+        Project::for_directory(&self.directory)
+    }
+
+    pub async fn list_projects(this: Instance<Self>) -> Result<ProjectCatalog, String> {
+        let task = this.with(|conversation| {
+            let directory = conversation.directory.clone();
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn_blocking(move || {
+                SessionStore::for_workspace(&directory)?
+                    .project_catalog(launch_directory().ok().as_deref())
+            })
+        });
+        task.await
+            .map_err(|err| format!("无法读取项目列表。{err}"))?
+            .map_err(|err| format!("无法读取项目列表。{err:#}"))
+    }
+
+    pub async fn set_project_archived(
+        this: Instance<Self>,
+        path: String,
+        archived: bool,
+    ) -> Result<(), String> {
+        let directory = PathBuf::from(path);
+        if !directory.is_absolute() {
+            return Err("项目文件夹路径必须是绝对路径。".into());
+        }
+        let task = this.with(|conversation| {
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn_blocking(move || {
+                let is_launch = launch_directory()
+                    .is_ok_and(|launch| launch.as_os_str() == directory.as_os_str());
+                SessionStore::for_workspace(&directory)?.set_project_archived(archived, is_launch)
+            })
+        });
+        task.await
+            .map_err(|err| format!("无法更改项目归档状态。{err}"))?
+            .map_err(|err| format!("无法更改项目归档状态。{err:#}"))
+    }
+
+    pub async fn delete_archived_project(
+        this: Instance<Self>,
+        path: String,
+        expected_chats: u64,
+        expected_generation: i64,
+    ) -> Result<(), String> {
+        let directory = PathBuf::from(path);
+        if !directory.is_absolute() {
+            return Err("项目文件夹路径必须是绝对路径。".into());
+        }
+        let task = this.with(|conversation| {
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn_blocking(move || {
+                SessionStore::for_workspace(&directory)?
+                    .delete_archived_project(expected_chats, expected_generation)
+            })
+        });
+        task.await
+            .map_err(|err| format!("无法永久删除项目。{err}"))?
+            .map_err(|err| format!("无法永久删除项目。{err:#}"))
+    }
+
+    pub async fn list_recent_sessions(this: Instance<Self>) -> Result<Vec<RecentSession>, String> {
+        let task = this.with(|conversation| {
+            let directory = conversation.directory.clone();
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn_blocking(move || SessionStore::for_workspace(&directory)?.list_recent())
+        });
+        task.await
+            .map_err(|err| format!("无法读取最近会话。{err}"))?
+            .map_err(|err| format!("无法读取最近会话。{err:#}"))
+    }
+
+    pub async fn select_project_folder(this: Instance<Self>) -> Result<Option<String>, String> {
+        let directory = this.with(|conversation| conversation.directory.clone());
+        Ok(
+            file_picker::select(directory, file_picker::Selection::Project)
+                .await?
+                .pop(),
+        )
+    }
+
+    pub async fn open_project_folder(directory: String) -> Result<(), String> {
+        file_picker::open_in_finder(directory).await
+    }
+
+    pub async fn select_attachment_files(
+        this: Instance<Self>,
+    ) -> Result<Vec<AttachmentFile>, String> {
+        let directory = this.with(|conversation| conversation.directory.clone());
+        file_picker::select(directory, file_picker::Selection::Attachments)
+            .await?
+            .into_iter()
+            .map(|path| {
+                let name = Path::new(&path)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or("无法读取所选文件名。")?
+                    .to_owned();
+                Ok(AttachmentFile { path, name })
+            })
+            .collect()
     }
 
     /// The configured model name for the status line. Sending reports configuration errors.
@@ -51,31 +287,120 @@ impl Conversation {
             .map(|config| config.model)
     }
 
-    pub fn list_skills() -> Result<Vec<SkillSummary>, String> {
-        skills::list().map_err(|err| format!("{err:#}"))
+    pub fn model_catalog() -> Result<ModelCatalog, String> {
+        load_model_catalog().map_err(|err| format!("{err:#}"))
     }
 
-    pub async fn send(
-        this: Instance<Self>,
-        prompt: String,
+    pub fn provider_settings() -> Result<ProviderSettings, String> {
+        load_provider_settings().map_err(|err| format!("{err:#}"))
+    }
+
+    pub fn save_provider(
+        name: String,
+        base_url: String,
         model: String,
-        permissions: String,
-        skill: Option<String>,
-    ) -> Result<String, String> {
-        if prompt.trim().is_empty() {
-            return Err("请输入消息。".into());
-        }
-        let settings = Settings {
-            model: (!model.is_empty()).then_some(model),
-            permissions: Permissions::from_str(&permissions, false)?,
-        };
+        models: Vec<String>,
+        api_key: Option<String>,
+        create: bool,
+        make_default: Option<bool>,
+    ) -> Result<ProviderSettings, String> {
+        save_provider(
+            &name,
+            &base_url,
+            &model,
+            &models,
+            api_key.as_deref(),
+            create,
+            make_default.unwrap_or(false),
+        )
+        .map_err(|err| format!("{err:#}"))
+    }
+
+    pub fn save_default_model(provider: String, model: String) -> Result<ProviderSettings, String> {
+        save_default_model(&provider, &model).map_err(|err| format!("{err:#}"))
+    }
+
+    pub async fn fetch_provider_models(
+        this: Instance<Self>,
+        base_url: String,
+        api_key: Option<String>,
+        saved_provider: Option<String>,
+    ) -> Result<Vec<String>, String> {
+        let task = this.with(|conversation| {
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn(async move {
+                let (endpoint, key) = load_draft_model_listing_config(
+                    &base_url,
+                    api_key.as_deref(),
+                    saved_provider.as_deref(),
+                )
+                .map_err(|error| format!("{error:#}"))?;
+                model_cache::fetch_ids(&endpoint, &key).await
+            })
+        });
+        task.await.map_err(|_| "无法获取模型列表。".to_owned())?
+    }
+
+    pub async fn fetch_models(
+        this: Instance<Self>,
+        provider: Option<String>,
+        refresh: Option<bool>,
+    ) -> Result<ModelDiscovery, String> {
+        let task = this.with(|conversation| {
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn(model_cache::fetch(provider, refresh.unwrap_or(false)))
+        });
+        task.await.map_err(|_| "无法获取模型列表。".into())
+    }
+
+    pub fn working_directory() -> String {
+        env::current_dir()
+            .map(|cwd| crate::config::display_path(&cwd))
+            .unwrap_or_default()
+    }
+
+    pub fn list_skills() -> Result<Vec<SkillSummary>, String> {
+        env::current_dir()
+            .map(|cwd| skills::list(&cwd))
+            .map_err(|err| format!("{err:#}"))
+    }
+
+    pub fn resolve_approval(&self, id: String, approved: bool) -> bool {
+        self.approvals.resolve(&id, approved)
+    }
+
+    pub fn interrupt(&self) -> bool {
+        self.approvals.interrupt()
+    }
+
+    pub async fn list_sessions(this: Instance<Self>) -> Result<Vec<SessionSummary>, String> {
         let requests = this.with(|conversation| conversation.requests.clone());
         let (reply, result) = oneshot::channel();
         requests
-            .send(Request {
-                settings,
-                skill,
-                prompt,
+            .send(Request::List { reply })
+            .await
+            .map_err(|_| "会话已结束。")?;
+        result
+            .await
+            .map_err(|_| "会话已结束。")?
+            .map_err(|err| format!("无法读取会话列表。{err:#}"))
+    }
+
+    pub async fn open_session(
+        this: Instance<Self>,
+        id: Option<String>,
+    ) -> Result<OpenedSession, String> {
+        let (requests, activity) = this.with(|conversation| {
+            (
+                conversation.requests.clone(),
+                conversation.approvals.begin_switch(),
+            )
+        });
+        let (reply, result) = oneshot::channel();
+        requests
+            .send(Request::Open {
+                id,
+                activity: activity?,
                 reply,
             })
             .await
@@ -83,75 +408,307 @@ impl Conversation {
         result
             .await
             .map_err(|_| "会话已结束。")?
-            .map_err(|err| format!("{err:#}"))
+            .map_err(|err| format!("无法打开会话。{err:#}"))
+    }
+
+    pub async fn send(
+        this: Instance<Self>,
+        prompt: String,
+        model: String,
+        permissions: String,
+        on_approval: Callback<ApprovalPrompt>,
+        skill: Option<String>,
+        display_prompt: Option<String>,
+        provider: Option<String>,
+        reasoning: Option<String>,
+        attachments: Option<Vec<String>>,
+    ) -> Result<TurnResult, String> {
+        if prompt.trim().is_empty() {
+            return Err("请输入消息。".into());
+        }
+        let reasoning = match reasoning.as_deref() {
+            None => None,
+            Some("low") => Some(ReasoningEffort::Low),
+            Some("medium") => Some(ReasoningEffort::Medium),
+            Some("high") => Some(ReasoningEffort::High),
+            _ => return Err("推理深度必须为低、中或高。".into()),
+        };
+        let settings = Settings {
+            model: (!model.is_empty()).then_some(model),
+            provider,
+            permissions: InteractivePermissions::from_str(&permissions, false)?,
+            reasoning,
+            config_revision: config_revision(),
+        };
+        let prompt = Prompt {
+            display: display_prompt.unwrap_or_else(|| prompt.clone()),
+            text: prompt,
+            skill,
+            attachments: attachments.unwrap_or_default(),
+        };
+        let (requests, approvals) = this.with(|conversation| {
+            (
+                conversation.requests.clone(),
+                conversation.approvals.clone(),
+            )
+        });
+        let cancellation = CancellationToken::new();
+        let (activity, mut events) = approvals.begin_turn(cancellation.clone())?;
+        let (reply, mut result) = oneshot::channel();
+        requests
+            .send(Request::Send {
+                settings,
+                prompt,
+                cancellation: cancellation.clone(),
+                activity,
+                reply,
+            })
+            .await
+            .map_err(|_| "会话已结束。")?;
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut result => {
+                    return result
+                        .map_err(|_| "会话已结束。")?
+                        .map_err(|err| format!("{err:#}"));
+                }
+                Some(prompt) = events.recv() => if !cancellation.is_cancelled() {
+                    on_approval.post(prompt);
+                },
+            }
+        }
     }
 }
 
 impl Drop for Conversation {
     fn drop(&mut self) {
+        self.approvals.interrupt();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
     }
 }
 
+struct ActiveAgent {
+    settings: Settings,
+    id: String,
+    agent: Agent,
+}
+
 #[derive(Default)]
 struct Session {
-    agent: Option<(Settings, Agent)>,
-    session_id: Option<String>,
-    // A replacement runtime has its own ephemeral storage. Transfer only
-    // the completed user/assistant exchange into the new session.
+    agent: Option<ActiveAgent>,
+    // Within one process a replacement agent receives the expanded skill prompts.
     history: Vec<(String, String)>,
+    transcript: Transcript,
 }
 
 impl Session {
-    async fn send(&mut self, prompt: String, settings: Settings) -> Result<String> {
+    fn restore(transcript: Transcript) -> Self {
+        let history = transcript
+            .messages
+            .iter()
+            .flat_map(|exchange| {
+                [
+                    ("user".into(), exchange.prompt.clone()),
+                    ("assistant".into(), exchange.reply.clone()),
+                ]
+            })
+            .collect();
+        Self {
+            agent: None,
+            history,
+            transcript,
+        }
+    }
+
+    async fn infer(
+        &mut self,
+        prompt: &str,
+        attachments: Vec<Attachment>,
+        settings: Settings,
+        cwd: &Path,
+        approvals: &Arc<ApprovalRelay>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<InferredReply>> {
         if self
             .agent
             .as_ref()
-            .is_some_and(|(current, _)| current != &settings)
+            .is_some_and(|active| active.settings != settings)
         {
-            self.agent.take();
-            self.session_id = None;
+            self.agent = None;
         }
-        let (_, agent) = match &mut self.agent {
+        let active = match &mut self.agent {
             Some(active) => active,
             slot @ None => {
-                let config = load_agent_config(settings.model.clone(), env::current_dir()?)?;
-                let agent = Box::pin(Agent::start_with_permissions(config, settings.permissions))
-                    .await
-                    .context("start yoke agent")?;
-                slot.insert((settings, agent))
+                static NEXT_AGENT: AtomicU64 = AtomicU64::new(1);
+                let id = format!(
+                    "yoke-{}-{}",
+                    std::process::id(),
+                    NEXT_AGENT.fetch_add(1, Ordering::Relaxed),
+                );
+                let model = settings.model.clone();
+                let config = match settings.provider.as_deref() {
+                    Some("") => load_top_level_config(model, cwd.to_owned())?,
+                    _ => load_provider_config(settings.provider.clone(), model, cwd.to_owned())?.0,
+                };
+                let agent = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Ok(None),
+                    agent = Agent::start_interactive(
+                        config, settings.permissions, settings.reasoning, &id, approvals.clone(),
+                    ) => {
+                        agent.context("start yoke agent")?
+                    }
+                };
+                slot.insert(ActiveAgent {
+                    settings,
+                    id,
+                    agent,
+                })
             }
         };
-        let outcome =
-            Box::pin(agent.conversation_turn(&prompt, self.session_id.as_deref(), &self.history))
-                .await
-                .map_err(|error| {
-                    turn_error(
-                        error,
-                        " 按 Enter 重试，或用 yoke exec --verbose 查看筛查原因。",
-                    )
-                })?;
-        self.session_id = Some(outcome.session_id);
-        self.history.push(("user".into(), prompt));
-        self.history
-            .push(("assistant".into(), outcome.reply.clone()));
-        Ok(outcome.reply)
+        approvals.set_agent(&active.id);
+        let outcome = Box::pin(active.agent.conversation_turn(
+            prompt,
+            &self.history,
+            attachments,
+            cancellation.clone(),
+        ))
+        .await;
+        Ok(outcome?.map(|outcome| InferredReply {
+            text: outcome.reply,
+            context: outcome.context_tokens.map(|used_tokens| ContextUsage {
+                used_tokens,
+                window_tokens: outcome.context_window,
+            }),
+        }))
+    }
+
+    async fn send(
+        &mut self,
+        prompt: Prompt,
+        settings: Settings,
+        cwd: &Path,
+        approvals: &Arc<ApprovalRelay>,
+        cancellation: CancellationToken,
+    ) -> Result<TurnResult> {
+        let outcome = async {
+            let expanded = match prompt.skill {
+                Some(name) => skills::prompt_for(cwd, &name, &prompt.text),
+                None => Ok(prompt.text),
+            };
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let mut expanded = expanded?;
+            SessionStore::for_workspace(cwd)?.prepare_to_send(&mut self.transcript)?;
+            let Some(files) = attachments::load(prompt.attachments, &cancellation).await? else {
+                return Ok(None);
+            };
+            let filenames = files
+                .iter()
+                .map(|file| file.name.as_str())
+                .collect::<Vec<_>>()
+                .join("、");
+            let reply =
+                Box::pin(self.infer(&expanded, files, settings, cwd, approvals, &cancellation))
+                    .await?;
+            if !filenames.is_empty() {
+                expanded.push_str("\n\n附件：");
+                expanded.push_str(&filenames);
+            }
+            Ok(reply.map(|reply| (expanded, reply)))
+        }
+        .await;
+        approvals.finish_turn();
+        let (expanded, inferred) = match outcome {
+            Ok(Some(exchange)) => exchange,
+            Ok(None) => {
+                self.agent = None;
+                return Ok(TurnResult::default());
+            }
+            Err(error) => {
+                if cancellation.is_cancelled() {
+                    self.agent = None;
+                }
+                return Err(error);
+            }
+        };
+
+        let InferredReply {
+            text: reply,
+            context,
+        } = inferred;
+        self.history.push(("user".into(), expanded));
+        self.history.push(("assistant".into(), reply.clone()));
+        self.transcript.messages.push(Exchange {
+            prompt: prompt.display,
+            reply: reply.clone(),
+            context,
+            completed_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
+        });
+        let saved =
+            SessionStore::for_workspace(cwd).and_then(|store| store.save(&mut self.transcript));
+        let (session_id, warning) = match saved {
+            Ok(id) => (Some(id), None),
+            Err(error) => (None, Some(format!("无法保存会话。{error:#}"))),
+        };
+        Ok(TurnResult {
+            reply: Some(reply),
+            warning,
+            session_id,
+            context,
+        })
     }
 }
 
-async fn run_session(mut inbox: mpsc::Receiver<Request>) {
+async fn run_session(
+    cwd: PathBuf,
+    mut inbox: mpsc::Receiver<Request>,
+    approvals: Arc<ApprovalRelay>,
+) {
     let mut session = Session::default();
     while let Some(request) = inbox.recv().await {
-        let result = match request.skill {
-            Some(name) => skills::prompt_for(&name, &request.prompt),
-            None => Ok(request.prompt),
-        };
-        let result = match result {
-            Ok(prompt) => Box::pin(session.send(prompt, request.settings)).await,
-            Err(error) => Err(error),
-        };
-        let _ = request.reply.send(result);
+        match request {
+            Request::Send {
+                settings,
+                prompt,
+                cancellation,
+                activity,
+                reply,
+            } => {
+                let result =
+                    Box::pin(session.send(prompt, settings, &cwd, &approvals, cancellation)).await;
+                drop(activity);
+                let _ = reply.send(result);
+            }
+            Request::List { reply } => {
+                let result = SessionStore::for_workspace(&cwd).and_then(|store| store.list());
+                let _ = reply.send(result);
+            }
+            Request::Open {
+                id,
+                activity,
+                reply,
+            } => {
+                let result = match id {
+                    Some(id) => SessionStore::for_workspace(&cwd).and_then(|store| store.load(&id)),
+                    None => Ok(Transcript::default()),
+                }
+                .map(|transcript| {
+                    session = Session::restore(transcript);
+                    OpenedSession {
+                        messages: session.transcript.messages.clone(),
+                    }
+                });
+                drop(activity);
+                let _ = reply.send(result);
+            }
+        }
     }
 }

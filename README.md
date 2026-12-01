@@ -1,64 +1,56 @@
+<img src="assets/yoke-brand-mark.png" width="112" height="112" alt="Yoke 标志">
+
 # Yoke
 
-Yoke 是一个 Rust 写的 AI 助手。
+Yoke 是基于 Rust、NSH 的本地编码 agent，提供交互 TUI、桌面端。
 
 ## 安装
 
-### 下载二进制文件
-to do。
+### 二进制安装
 
-### 手动编译
-
-手动编译需要安装 Rust。在 Yoke 源码目录运行以下命令。首次构建会下载依赖。
+从 GitHub Releases 下载对应的最新版本，校验 SHA-256 后安装到 `~/.local/bin`。
 
 ```sh
-cargo install --locked --path .
+curl -fsSL https://raw.githubusercontent.com/Liripo/yoke/main/scripts/install.sh | sh
 ```
 
-## 配置运行
+运行 `yoke --version` 确认版本。如果终端找不到 `yoke`，运行 `export PATH="$HOME/.local/bin:$PATH"`。
 
-在 `~/.yoke/config.toml` 中填入以下配置。
+手动安装时，[在 GitHub Releases 下载](https://github.com/Liripo/yoke/releases) 下载 `yoke-cli-*-aarch64-apple-darwin.tar.gz`，解压后将 `yoke` 放入 `PATH` 中的目录。
 
-```toml
-provider = "openai"
-[providers.openai]
-base_url = ""
-model = "gpt-6.1-sol"
-api_key = "$OPENAI_API_KEY"
-```
+**桌面版**。[在 GitHub Releases 下载](https://github.com/Liripo/yoke/releases) 下载 `Yoke_*_aarch64.dmg`。
 
-在终端运行 `yoke` 打开对话界面。在源码目录可以直接用 `cargo run`。输入消息后按 Enter 发送，按 Ctrl+C 退出。
+### 从源码编译
 
-输入 `/` 查看命令。用 ↑↓ 选择候选，按 Tab 补全，按 Enter 执行。
-
-| 命令 | 用途 |
-| --- | --- |
-| `/help` | 查看全部命令。 |
-| `/status` | 查看当前模型和权限。 |
-| `/model [模型 ID]` | 查看当前模型，或在当前 Provider 下切换模型。 |
-| `/permissions [模式]` | 查看或切换当前会话使用的工具权限。 |
-| `/skills [名称] [任务]` | 列出技能，或使用指定技能开始一轮对话。 |
-
-`/skills` 读取每个技能目录中的 `SKILL.md`。同名时按当前项目的 `.agents/skills`、`~/.yoke/skills`、`~/.agents/skills` 的顺序选择。`/model` 和 `/permissions` 从下一轮生效，并保留本次对话的消息。
-
-在脚本或管道中使用 `yoke exec`。要查看所用模型和安全检查结果，加上 `--verbose`。
+安装 Rust 工具链。克隆仓库并进入源码目录。
 
 ```sh
-yoke exec --provider openai --verbose '你好'
+git clone https://github.com/Liripo/yoke.git
+cd yoke
 ```
 
-首次发送消息时，Yoke 会加载 OpenHuman 的 TinySecurity 模块。缓存缺失时需要下载发布包。模块启动失败时，错误会提示检查网络或缓存。
-
-## 执行权限
-
-`yoke exec` 默认使用 `read-only`。用 `--permissions` 为本次执行选择权限。
-
-| 模式 | 工具权限 |
-| --- | --- |
-| `read-only` | 读取、列出和搜索 `--cwd` 中的文件。 |
-| `workspace-write` | 还可以在 `--cwd` 中创建、修改和补丁编辑文件。在 Unix 上，内置文件工具拒绝修改已有硬链接的目标。 |
-| `full-access` | 开放 OpenHuman 默认工具，允许在工作目录所在文件系统内访问路径。OpenHuman 的受保护路径规则和进程权限继续生效。 |
+安装 cli 版本。
 
 ```sh
-yoke exec --permissions workspace-write '修改 README 中的拼写错误'
+cargo install --locked --path . --bin yoke
 ```
+
+同时安装终端版和桌面版。安装后运行 `yoke-desktop` 打开桌面窗口。
+
+```sh
+cargo install --locked --path . --features gui
+```
+
+## 快速开始
+
+配置模型服务后，在项目目录运行以下命令。[配置模型](docs/usage.md#配置模型)
+
+```sh
+yoke                      # 交互终端
+yoke exec '解释项目结构'    # 单轮执行
+```
+
+## 文档
+
+- [使用指南](docs/usage.md) · 模型配置、终端命令和桌面操作
+- [开发命令](DEVELOPING.md) · 从源码启动、热更新和测试

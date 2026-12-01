@@ -37,8 +37,6 @@ Read the [feature map](features/README.md) and the matching recipe. Run one feat
 
 The helper creates a fresh home, config file, and workspace per run. Runs with inference start a streaming Responses fixture on a new `127.0.0.1` port and use only fixture credentials. Runs can share a built binary and execute in parallel. If the sandbox blocks loopback, run the helper with permission to bind and connect on the local interface. `doctor` and `entrypoints` work without a listening socket.
 
-For offline inference tests, set `OPENHUMAN_BUNDLED_MODULES` to the local release bundle directory containing the pinned TinySecurity and TinyBox modules. The helper passes that path into the temporary home so OpenHuman can load the native modules.
-
 ## Evidence
 
 Each run prints the path to `yoke-verify-evidence-*/evidence.json` in the system temp directory. Read that file before reporting a result. It records the feature, commands, stdin, stdout, stderr, exit codes, and the requests seen by the local endpoint. For the workspace read, it records whether the fixture was unchanged. Check the route, model, and credential source against the recipe. The evidence records a credential label, never the HTTP Authorization header.

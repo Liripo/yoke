@@ -8,13 +8,13 @@
 - `permissions-workspace-write` writes and edits files under `--cwd`.
 - `permissions-containment` rejects absolute paths and links that escape `--cwd`.
 - `permissions-tool-scope` rejects shell and the `use_skill` gateway in restricted modes.
-- `permissions-full-access` opens the upstream tool set with the process's file permissions.
+- `permissions-full-access` allows file and shell tools to use the process's permissions.
 
 ## How to get to it (user POV)
 
 - Run `yoke exec '总结项目'` with the default read-only mode.
 - Run `yoke exec --permissions workspace-write '修改 README'` for bounded writes.
-- Run `yoke exec --permissions full-access '执行任务'` to select the upstream tools explicitly.
+- Run `yoke exec --permissions full-access '执行任务'` to explicitly allow unrestricted tool access.
 
 ## Driving it with drive.py
 
@@ -28,6 +28,6 @@ Build once and run doctor first. The helper creates its own files and scripted R
 
 ## Gotchas
 
-- These modes enforce tool permissions. OS command isolation needs a separate sandbox implementation.
+- Interactive workspace-write shell calls require approval and an operating system sandbox. Exercise approval and cancellation with `python3 tests/tui.py`.
 - Tools can return a denial to the model while the overall turn still exits successfully. Inspect tool results and the files themselves.
 - The helper limits all writes, including the full-access case, to its temporary fixtures.
