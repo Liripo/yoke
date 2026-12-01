@@ -265,7 +265,7 @@ impl Conversation {
     }
 
     pub async fn open_project_folder(directory: String) -> Result<(), String> {
-        file_picker::open_in_finder(directory).await
+        file_picker::open_folder(directory).await
     }
 
     pub async fn select_attachment_files(

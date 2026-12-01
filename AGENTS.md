@@ -9,7 +9,7 @@ Yoke 用 Rust 和 Rig 实现本地编码工作流。参考本地 `../codex/codex
 | 改动 | 先读 | 需要保留的行为 |
 | --- | --- | --- |
 | 命令行 | [src/main.rs](src/main.rs) | `yoke exec` 执行一轮，接受位置参数或管道输入。stdout 留给回复，`--json` 成功时只写一个 JSON 对象。诊断和 `--verbose` 进度走 stderr，执行失败返回非零退出码。 |
-| 交互界面 | [ui/App.tsx](ui/App.tsx)、[ui/desktop/App.tsx](ui/desktop/App.tsx)、[DESIGN.md](DESIGN.md) | 无参数的 `yoke` 打开 NSH TUI。`yoke-desktop` 通过 `gui` feature 启动 macOS 窗口，桌面组件来自 shadcn-nsh 注册表。两个界面通过 `yoke/native` 的 `Conversation` 发送消息和处理审批，凭据留在 Rust。 |
+| 交互界面 | [ui/App.tsx](ui/App.tsx)、[ui/desktop/App.tsx](ui/desktop/App.tsx)、[DESIGN.md](DESIGN.md) | 无参数的 `yoke` 打开 NSH TUI。`yoke-desktop` 通过 `gui` feature 启动 macOS 或 Windows 原生窗口，桌面组件来自 shadcn-nsh 注册表。两个界面通过 `yoke/native` 的 `Conversation` 发送消息和处理审批，凭据留在 Rust。 |
 | 多轮会话 | [src/conversation.rs](src/conversation.rs)、[src/conversation/sessions.rs](src/conversation/sessions.rs) | 续聊保留本轮模型消息和工具结果。切换模型或权限、取消当前轮、打开已保存会话后，用已完成的对话重建上下文。`Conversation` 在创建时绑定项目实际路径。`rig-memory` 将已完成的提问、回复和思考内容写入 JSONL，项目权限由 Rust 校验。 |
 | 技能 | [src/skills.rs](src/skills.rs) | 项目 `.agents/skills`、个人 `~/.yoke/skills`、个人 `~/.agents/skills` 按优先级排列。`/skills` 在本地列出目录，显式选中的技能以 `SKILL.md` 正文参与一轮模型请求。 |
 | Provider 和凭据 | [src/config.rs](src/config.rs) | `--provider` 优先于配置中的 `provider`。选中命名 Provider 后，从该条目取地址和凭据，`--model` 可以覆盖它的模型。只有未选择 Provider 时才走顶层配置和 `OPENAI_*` 默认值。 |

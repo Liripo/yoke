@@ -177,7 +177,7 @@ def doctor(cli):
     require(version.returncode == 0 and version.stdout.startswith("yoke "), "could not identify the Yoke binary")
     help_text, _ = cli.run("check exec CLI", "exec", "--help")
     flags = ("--cwd", "--model", "--provider", "--verbose", "--json", "--permissions")
-    require(help_text.returncode == 0 and "Usage: yoke exec" in help_text.stdout
+    require(help_text.returncode == 0 and f"Usage: {cli.binary.name} exec" in help_text.stdout
             and all(flag in help_text.stdout for flag in flags), "exec help or its flags are missing")
 
 

@@ -132,9 +132,21 @@ jobs:
           compression-level: 0
 
   windows:
-    name: Windows x64 compile check
-    if: github.event_name == 'pull_request'
+    name: Windows x64 (${{ matrix.variant }})
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: cli
+            binary: yoke
+            cargo_flags: ''
+          - variant: gui
+            binary: yoke-desktop
+            cargo_flags: '--features gui'
+    env:
+      BIN_PATH: ${{ github.event_name == 'push' && 'target/release/' || 'target/debug/' }}${{ matrix.binary }}.exe
+      LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -143,15 +155,54 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
 
-      - name: Check Rust targets
-        env:
-          LIBCLANG_PATH: 'C:\Program Files\LLVM\bin'
-        run: cargo check --locked --all-targets
+      - name: Check, test, and build
+        if: github.event_name == 'pull_request'
+        run: |
+          cargo check --locked --all-targets ${{ matrix.cargo_flags }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked ${{ matrix.cargo_flags }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --bin ${{ matrix.binary }} ${{ matrix.cargo_flags }}
+
+      - name: Check desktop hot reload
+        if: github.event_name == 'pull_request' && matrix.variant == 'gui'
+        run: cargo check --locked --features gui-dev --bin yoke-desktop
+
+      - name: Build release binary
+        if: github.event_name == 'push'
+        run: cargo build --locked --release --bin ${{ matrix.binary }} ${{ matrix.cargo_flags }}
+
+      - name: Verify CLI entry points
+        if: matrix.variant == 'cli'
+        run: |
+          python .agents/skills/verify/drive.py --bin $env:BIN_PATH doctor
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python .agents/skills/verify/drive.py --bin $env:BIN_PATH entrypoints
+
+      - name: Verify desktop entry point
+        if: matrix.variant == 'gui'
+        run: |
+          & $env:BIN_PATH --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:BIN_PATH --help
+
+      - name: Package Windows build
+        if: github.event_name == 'push'
+        run: ./scripts/package-windows.ps1 -Variant ${{ matrix.variant }} -Binary $env:BIN_PATH
+
+      - name: Upload Windows release assets
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: yoke-windows-x64-${{ matrix.variant }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
 
   release:
     name: Publish release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, linux]
+    needs: [macos, linux, windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -175,13 +226,15 @@ jobs:
           macos_cli=(yoke-cli-*-aarch64-apple-darwin.tar.gz)
           linux_cli=(yoke-cli-*-x86_64-unknown-linux-gnu.tar.gz)
           gui=(Yoke_*_aarch64.dmg)
-          if (( ${#macos_cli[@]} != 1 || ${#linux_cli[@]} != 1 || ${#gui[@]} != 1 )); then
-            echo 'Expected macOS and Linux CLI archives and one macOS desktop disk image.' >&2
+          windows_cli=(yoke-cli-*-x86_64-pc-windows-msvc.zip)
+          windows_gui=(yoke-desktop-*-x86_64-pc-windows-msvc.zip)
+          if (( ${#macos_cli[@]} != 1 || ${#linux_cli[@]} != 1 || ${#gui[@]} != 1 || ${#windows_cli[@]} != 1 || ${#windows_gui[@]} != 1 )); then
+            echo 'Expected macOS, Linux and Windows CLI archives, a macOS desktop disk image, and a Windows desktop archive.' >&2
             exit 1
           fi
 
           assets=()
-          for archive in "${macos_cli[0]}" "${linux_cli[0]}" "${gui[0]}"; do
+          for archive in "${macos_cli[0]}" "${linux_cli[0]}" "${gui[0]}" "${windows_cli[0]}" "${windows_gui[0]}"; do
             sha256sum --check "$archive.sha256"
             assets+=("$archive" "$archive.sha256")
           done

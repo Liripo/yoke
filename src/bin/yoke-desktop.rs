@@ -1,6 +1,6 @@
 #[path = "../gui.rs"]
 mod gui;
-#[cfg(all(target_os = "macos", feature = "gui-dev"))]
+#[cfg(all(any(target_os = "macos", windows), feature = "gui-dev"))]
 #[path = "../ui_dev.rs"]
 mod ui_dev;
 
@@ -13,6 +13,11 @@ use clap::Parser;
 struct Cli {}
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(workbench_appcontainer::FLAG.as_ref()) {
+        std::process::exit(workbench_appcontainer::launch());
+    }
+
     Cli::parse();
     match run() {
         Ok(()) => ExitCode::SUCCESS,

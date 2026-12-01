@@ -11,7 +11,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(output.join("yoke-ui.js"), code)?;
     }
     #[cfg(all(feature = "gui", not(feature = "gui-dev")))]
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+    if matches!(
+        env::var("CARGO_CFG_TARGET_OS").as_deref(),
+        Ok("macos" | "windows")
+    ) {
         bundle_gui(&output)?;
     }
     Ok(())

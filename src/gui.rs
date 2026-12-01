@@ -1,17 +1,22 @@
 use anyhow::Result;
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
-use {nsh_platform_macos::AppSource, yoke::APP_ID};
+use nsh_platform_macos as desktop;
+#[cfg(all(windows, feature = "gui"))]
+use nsh_platform_windows as desktop;
 
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(all(any(target_os = "macos", windows), feature = "gui"))]
+use {desktop::AppSource, yoke::APP_ID};
+
+#[cfg(all(any(target_os = "macos", windows), feature = "gui"))]
 pub fn run() -> Result<()> {
-    use nsh_platform_macos::set_ui_sets;
+    use desktop::set_ui_sets;
 
     let sets = vec![nsh_base::registry(), yoke::registry()];
     #[cfg(feature = "gui-dev")]
     {
         set_ui_sets(sets.clone());
-        nsh_platform_macos::dev::init_logging();
+        desktop::dev::init_logging();
         crate::ui_dev::run("ui/desktop/App.tsx", &sets, Some("desktop"), |url| {
             run_window(AppSource::DevServer(url))
         })
@@ -19,7 +24,7 @@ pub fn run() -> Result<()> {
     #[cfg(not(feature = "gui-dev"))]
     {
         set_ui_sets(sets);
-        let bundle = nsh_platform_macos::Bundle::source(
+        let bundle = desktop::Bundle::source(
             include_str!(concat!(env!("OUT_DIR"), "/yoke-desktop.js")).into(),
         );
         run_window(AppSource::Bundle(bundle))
@@ -27,14 +32,12 @@ pub fn run() -> Result<()> {
 }
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
-fn run_window(source: AppSource) -> Result<()> {
+fn set_app_icon() -> Result<()> {
     use anyhow::Context;
     use nsh_platform_macos::{
-        AppOptions, Appearance,
         objc2::{AnyThread, MainThreadMarker},
         objc2_app_kit::{NSApplication, NSImage},
         objc2_foundation::NSData,
-        run_app,
     };
 
     let main = MainThreadMarker::new().context("open the desktop window on the main thread")?;
@@ -42,6 +45,15 @@ fn run_window(source: AppSource) -> Result<()> {
     let icon = NSImage::initWithData(NSImage::alloc(), &data).context("load the Yoke app icon")?;
     // SAFETY: AppKit receives a non-null image on the main thread.
     unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
+    Ok(())
+}
+
+#[cfg(all(any(target_os = "macos", windows), feature = "gui"))]
+fn run_window(source: AppSource) -> Result<()> {
+    use desktop::{AppOptions, Appearance, run_app};
+
+    #[cfg(target_os = "macos")]
+    set_app_icon()?;
 
     let result = run_app(
         source,
@@ -60,7 +72,7 @@ fn run_window(source: AppSource) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(all(target_os = "macos", feature = "gui")))]
+#[cfg(not(all(any(target_os = "macos", windows), feature = "gui")))]
 pub fn run() -> Result<()> {
-    anyhow::bail!("the desktop app requires macOS and a build with `--features gui`");
+    anyhow::bail!("the desktop app requires macOS or Windows and a build with `--features gui`");
 }

@@ -20,8 +20,11 @@ curl -fsSL https://raw.githubusercontent.com/Liripo/yoke/main/scripts/install.sh
 
 - macOS Apple Silicon 使用 `yoke-cli-*-aarch64-apple-darwin.tar.gz`。
 - Linux x86_64 使用 `yoke-cli-*-x86_64-unknown-linux-gnu.tar.gz`，需要 glibc。
+- Windows x64 使用 `yoke-cli-*-x86_64-pc-windows-msvc.zip`，解压后运行 `yoke.exe`。
 
 **桌面版**。[在 GitHub Releases 下载](https://github.com/Liripo/yoke/releases) 下载 `Yoke_*_aarch64.dmg`。
+
+Windows x64 桌面版下载 `yoke-desktop-*-x86_64-pc-windows-msvc.zip`，解压后运行 `yoke-desktop.exe`。
 
 ### 从源码编译
 
@@ -38,7 +41,7 @@ cd yoke
 cargo install --locked --path . --bin yoke
 ```
 
-同时安装终端版和桌面版。安装后运行 `yoke-desktop` 打开桌面窗口。
+在 macOS 或 Windows 上同时安装终端版和桌面版。Windows 需要 Visual Studio Build Tools 的 C++ 工作负载和 Windows SDK。安装后运行 `yoke-desktop` 打开桌面窗口。
 
 ```sh
 cargo install --locked --path . --features gui

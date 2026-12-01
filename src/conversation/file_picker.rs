@@ -7,7 +7,7 @@ pub(super) enum Selection {
 }
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
-pub(super) async fn open_in_finder(directory: String) -> Result<(), String> {
+pub(super) async fn open_folder(directory: String) -> Result<(), String> {
     use nsh_platform_macos::objc2_foundation::{NSString, NSURL};
     use objc2_app_kit::NSWorkspace;
 
@@ -30,9 +30,17 @@ pub(super) async fn open_in_finder(directory: String) -> Result<(), String> {
         .map_err(str::to_owned)
 }
 
-#[cfg(not(all(target_os = "macos", feature = "gui")))]
-pub(super) async fn open_in_finder(_directory: String) -> Result<(), String> {
-    Err("在 Finder 中打开项目需要 macOS 桌面界面。".into())
+#[cfg(all(windows, feature = "gui"))]
+pub(super) async fn open_folder(directory: String) -> Result<(), String> {
+    if !std::path::Path::new(&directory).is_dir() {
+        return Err("项目文件夹已移动或不可访问。".into());
+    }
+    nsh_core::element::open_path(directory).await
+}
+
+#[cfg(not(all(any(target_os = "macos", windows), feature = "gui")))]
+pub(super) async fn open_folder(_directory: String) -> Result<(), String> {
+    Err("打开项目文件夹需要桌面界面。".into())
 }
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
@@ -89,10 +97,36 @@ fn open_panel(directory: &std::path::Path, selection: Selection) -> Result<Vec<S
         .collect()
 }
 
-#[cfg(not(all(target_os = "macos", feature = "gui")))]
+#[cfg(all(windows, feature = "gui"))]
+pub(super) async fn select(
+    directory: PathBuf,
+    selection: Selection,
+) -> Result<Vec<String>, String> {
+    use nsh_core::{element::pick_paths, file_dialog::OpenDialog};
+
+    let dialog = match selection {
+        Selection::Project => OpenDialog::folders().title("添加项目").button_label("打开"),
+        Selection::Attachments => OpenDialog::files()
+            .multiple(true)
+            .title("添加附件")
+            .button_label("添加"),
+    };
+    pick_paths(dialog.directory(directory))
+        .await?
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| "无法读取所选路径。".into())
+        })
+        .collect()
+}
+
+#[cfg(not(all(any(target_os = "macos", windows), feature = "gui")))]
 pub(super) async fn select(
     _directory: PathBuf,
     _selection: Selection,
 ) -> Result<Vec<String>, String> {
-    Err("文件选择需要 macOS 桌面界面。".into())
+    Err("文件选择需要桌面界面。".into())
 }

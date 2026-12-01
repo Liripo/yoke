@@ -1,4 +1,4 @@
-import { computed, List, View, Text } from "nsh";
+import { computed, List, platform, View, Text } from "nsh";
 import type { ViewStyle } from "nsh";
 import { Menu, MenuItem, MenuSeparator } from "nsh/base";
 import type { Conversation } from "yoke/native";
@@ -88,7 +88,7 @@ function ProjectMenu(props: {
     >
       <ProjectMenuItem
         testID={`project-open-folder-${props.path}`}
-        label="在 Finder 中显示"
+        label={platform.os === "windows" ? "在资源管理器中打开" : "在 Finder 中显示"}
         icon={FolderOpen}
         onSelect={() => props.onAction("open-folder")}
       />

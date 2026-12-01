@@ -8,8 +8,8 @@ default-run = "yoke"
 
 [features]
 editor-types = ["dep:nsh-bundler", "dep:nsh-js", "nsh-core/declarations"]
-gui = ["dep:dispatch2", "dep:nsh-base", "dep:nsh-platform-macos", "dep:objc2-app-kit", "nsh-bundler/bundle"]
-gui-dev = ["gui", "dep:nsh-bundler", "dep:nsh-dev", "dep:nsh-js", "nsh-platform-macos/dev"]
+gui = ["dep:dispatch2", "dep:nsh-base", "dep:nsh-platform-macos", "dep:nsh-platform-windows", "dep:objc2-app-kit", "nsh-bundler/bundle"]
+gui-dev = ["gui", "dep:nsh-bundler", "dep:nsh-dev", "dep:nsh-js", "nsh-platform-macos/dev", "nsh-platform-windows/dev"]
 tui-dev = ["dep:nsh-bundler", "dep:nsh-dev", "dep:nsh-js", "nsh-platform-tui/dev"]
 
 [[bin]]
@@ -30,6 +30,7 @@ clap = { version = "4.5", features = ["derive"] }
 csv = "1"
 futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
+nsh-base = { version = "0.7.2", default-features = false, optional = true }
 nsh-bundler = { version = "0.7.2", default-features = false, features = ["bundle"], optional = true }
 nsh-core = "0.7.2"
 nsh-dev = { version = "0.7.2", default-features = false, features = ["server"], optional = true }
@@ -58,12 +59,12 @@ uuid = { version = "1", features = ["v4"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+nsh-platform-windows = { version = "0.7.2", default-features = false, features = ["js", "svg"], optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 workbench-appcontainer = "=0.7.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3.1", optional = true }
-nsh-base = { version = "0.7.2", default-features = false, optional = true }
 nsh-platform-macos = { version = "0.7.2", default-features = false, features = ["js", "svg"], optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSOpenPanel", "NSSavePanel"], optional = true }
 
