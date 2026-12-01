@@ -1,7 +1,13 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use futures_util::StreamExt;
+use nsh_core::prelude::JsObject;
 use rig_core::{
     Model,
     completion::{
@@ -12,8 +18,11 @@ use rig_core::{
         },
     },
     providers::openai::{OpenAIConfig, responses_api::wire::Responses},
+    streaming::{Item, StreamEvent},
 };
-use serde_json::json;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::conversation::approvals::ApprovalRelay;
@@ -62,9 +71,28 @@ pub(crate) struct Attachment {
 
 pub struct TurnOutcome {
     pub reply: String,
+    pub reasoning: Option<String>,
+    pub tools: Vec<ToolActivity>,
     pub usage: Option<Usage>,
     pub context_tokens: Option<u64>,
     pub context_window: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, JsObject)]
+pub struct ToolActivity {
+    pub index: u32,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[prop(skip_none)]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[prop(skip_none)]
+    pub success: Option<bool>,
+}
+
+pub(crate) enum TurnUpdate {
+    Reasoning(String),
+    Tool(ToolActivity),
 }
 
 pub enum AgentProgress {
@@ -152,6 +180,7 @@ impl Agent {
             &[],
             CancellationToken::new(),
             on_progress,
+            None,
         )
         .await?
         .context("model turn cancelled")
@@ -163,6 +192,7 @@ impl Agent {
         seed: &[(String, String)],
         attachments: Vec<Attachment>,
         cancellation: CancellationToken,
+        updates: &mpsc::UnboundedSender<TurnUpdate>,
     ) -> Result<Option<TurnOutcome>> {
         let mut content = vec![UserContent::text(prompt)];
         for attachment in attachments {
@@ -197,8 +227,14 @@ impl Agent {
                 )),
             }
         }
-        self.complete(Message::User { content }, seed, cancellation, None)
-            .await
+        self.complete(
+            Message::User { content },
+            seed,
+            cancellation,
+            None,
+            Some(updates),
+        )
+        .await
     }
 
     async fn complete(
@@ -207,6 +243,7 @@ impl Agent {
         seed: &[(String, String)],
         cancellation: CancellationToken,
         on_progress: Option<fn(AgentProgress)>,
+        updates: Option<&mpsc::UnboundedSender<TurnUpdate>>,
     ) -> Result<Option<TurnOutcome>> {
         let mut messages = self.messages.clone();
         if messages.is_empty() {
@@ -221,6 +258,8 @@ impl Agent {
         messages.push(Arc::new(input));
         let definitions = self.tools.definitions();
         let mut totals = UsageTotals::default();
+        let mut reasoning_parts = Vec::new();
+        let mut tools = Vec::new();
         let mut params = json!({"store": false});
         if let Some(reasoning) = self.reasoning {
             params["reasoning"] = json!({"effort": reasoning.as_str()});
@@ -239,16 +278,44 @@ impl Agent {
                 .messages(history.iter().cloned())
                 .tools(definitions.clone())
                 .additional_params(params.clone());
-            let stream = self.model.stream(request).map_err(provider_error)?;
+            let mut stream = self.model.stream(request).map_err(provider_error)?;
+            let finish = async {
+                if let Some(post) = updates {
+                    let mut pending = if reasoning_parts.is_empty() {
+                        String::new()
+                    } else {
+                        "\n\n".into()
+                    };
+                    let mut last = None::<Instant>;
+                    while let Some(event) = stream.next().await {
+                        if let Item::Event(StreamEvent::Reasoning { text, .. }) = event? {
+                            pending.push_str(&text);
+                            if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
+                                let _ =
+                                    post.send(TurnUpdate::Reasoning(std::mem::take(&mut pending)));
+                                last = Some(Instant::now());
+                            }
+                        }
+                    }
+                    if last.is_some() && !pending.is_empty() {
+                        let _ = post.send(TurnUpdate::Reasoning(pending));
+                    }
+                }
+                stream.finish().await
+            };
             let response = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Ok(None),
-                response = tokio::time::timeout(Duration::from_secs(180), stream.finish()) => {
+                response = tokio::time::timeout(Duration::from_secs(180), finish) => {
                     response.context("模型服务回复超时，请重试。")?.map_err(provider_error)?
                 }
             };
             ensure!(!response.stop().is_failure(), "模型服务未能完成回复。");
             totals.record(&response.usage);
+            let reasoning = response.reasoning();
+            if !reasoning.trim().is_empty() {
+                reasoning_parts.push(reasoning);
+            }
             let context_tokens = response.usage.context_tokens();
             let message = response.message().context("模型服务返回空回复")?;
             messages.push(Arc::new(message));
@@ -259,6 +326,16 @@ impl Agent {
                     return Ok(None);
                 }
                 let tool_name = call.function.name.to_string();
+                let activity = updates.map(|post| {
+                    let activity = ToolActivity {
+                        index: tools.len() as u32,
+                        name: tool_name.clone(),
+                        target: tool_target(&tool_name, &call.function.arguments),
+                        success: None,
+                    };
+                    let _ = post.send(TurnUpdate::Tool(activity.clone()));
+                    activity
+                });
                 if let Some(progress) = on_progress {
                     progress(AgentProgress::ToolCallStarted {
                         tool_name: tool_name.clone(),
@@ -292,6 +369,11 @@ impl Agent {
                     });
                 }
                 let is_error = result.is_error;
+                if let (Some(post), Some(mut activity)) = (updates, activity) {
+                    activity.success = Some(!is_error);
+                    let _ = post.send(TurnUpdate::Tool(activity.clone()));
+                    tools.push(activity);
+                }
                 let mut answer = call.result(vec![ToolResultContent::text(result.text())]);
                 answer.is_error = is_error;
                 results.push(answer);
@@ -301,10 +383,13 @@ impl Agent {
                 ensure!(!reply.trim().is_empty(), "模型服务返回空回复。");
                 self.messages = messages;
                 let usage = (totals.tokens.input_tokens.is_some()
-                    || totals.tokens.output_tokens.is_some())
+                    || totals.tokens.output_tokens.is_some()
+                    || totals.tokens.reasoning_tokens.is_some())
                 .then_some(totals.tokens);
                 return Ok(Some(TurnOutcome {
                     reply,
+                    reasoning: (!reasoning_parts.is_empty()).then(|| reasoning_parts.join("\n\n")),
+                    tools,
                     usage,
                     context_tokens,
                     context_window: None,
@@ -314,6 +399,25 @@ impl Agent {
         }
         bail!("Reached the tool-call limit ({MAX_ITERATIONS}).")
     }
+}
+
+fn tool_target(name: &str, arguments: &Map<String, Value>) -> Option<String> {
+    let field = match name {
+        "shell" => "command",
+        "grep" | "glob" => "pattern",
+        "csv_export" => "filename",
+        "file_read" | "file_write" | "edit" | "apply_patch" | "list" => "path",
+        _ => return None,
+    };
+    let text = arguments.get(field).and_then(Value::as_str)?;
+    let mut chars = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch });
+    let mut target: String = chars.by_ref().take(240).collect();
+    if chars.next().is_some() {
+        target.push('…');
+    }
+    Some(target)
 }
 
 fn provider_error(error: rig_core::error::ProviderError) -> anyhow::Error {

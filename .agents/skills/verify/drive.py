@@ -18,6 +18,7 @@ PROMPT = "你好"
 REPLY = "来自本地模拟端点的回复"
 READ_PROMPT = "Read the fixture file fixture.txt"
 FILE_TEXT = "contents from the Yoke read-only fixture"
+REASONING_TEXT = "来自本地模拟端点的思考"
 KEYS = {name: f"yoke-fixture-key-{name}" for name in ("legacy", "default", "selected")}
 
 
@@ -63,12 +64,12 @@ def responses_server(requests, cli):
                 ]
             else:
                 item_id = f"msg_{sequence}"
-                part = {"type": "output_text", "text": REPLY, "annotations": [], "logprobs": []}
+                part = {"type": "output_text", "text": cli.reply_text, "annotations": [], "logprobs": []}
                 item = {"id": item_id, "type": "message", "status": "completed", "role": "assistant", "content": [part]}
                 text_event = {"output_index": 0, "content_index": 0, "item_id": item_id}
                 events = [
                     ("response.output_item.added", {"output_index": 0, "item": {**item, "status": "in_progress", "content": []}}),
-                    ("response.output_text.delta", {**text_event, "delta": REPLY}),
+                    ("response.output_text.delta", {**text_event, "delta": cli.reply_text}),
                     ("response.output_item.done", {"output_index": 0, "item": item}),
                 ]
             response = {
@@ -76,6 +77,24 @@ def responses_server(requests, cli):
                 "status": "completed", "model": model, "tools": [],
                 "output": [item], "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
             }
+            if cli.reasoning:
+                reasoning_id = f"rs_{sequence}"
+                reasoning = {
+                    "id": reasoning_id, "type": "reasoning", "status": "completed",
+                    "content": [{"type": "reasoning_text", "text": cli.reasoning}],
+                }
+                for _, data in events:
+                    data["output_index"] = 1
+                events = [
+                    ("response.output_item.added", {"output_index": 0, "item": {**reasoning, "content": []}}),
+                    ("response.reasoning_text.delta", {
+                        "output_index": 0, "content_index": 0, "item_id": reasoning_id, "delta": cli.reasoning,
+                    }),
+                    ("response.output_item.done", {"output_index": 0, "item": reasoning}),
+                    *events,
+                ]
+                response["output"].insert(0, reasoning)
+                response["usage"]["output_tokens_details"] = {"reasoning_tokens": 2}
             events.insert(0, ("response.created", {
                 "response": {**response, "status": "in_progress", "output": [], "usage": None},
             }))
@@ -86,6 +105,9 @@ def responses_server(requests, cli):
             for index, (event, data) in enumerate(events):
                 payload = {"type": event, "sequence_number": index, **data}
                 self.wfile.write(f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode())
+                if event == "response.reasoning_text.delta" and cli.reasoning_gate is not None:
+                    self.wfile.flush()
+                    cli.reasoning_gate.wait(timeout=12)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
@@ -103,6 +125,9 @@ class Cli:
         self.steps = steps
         self.requests = []
         self.tool_call = None
+        self.reasoning = None
+        self.reasoning_gate = None
+        self.reply_text = REPLY
         user_dir = scratch / "home"
         self.config = user_dir / ".yoke/config.toml"
         self.config.parent.mkdir(parents=True)
@@ -209,13 +234,19 @@ def output(cli, endpoint):
     notes.mkdir()
     fixture = notes / "fixture.txt"
     fixture.write_text(FILE_TEXT, encoding="utf-8")
-    result, calls = cli.run("inspect JSON and tool progress", "exec", "--cwd", str(notes), "--verbose", "--json", READ_PROMPT)
+    cli.reasoning = REASONING_TEXT
+    try:
+        result, calls = cli.run("inspect JSON and tool progress", "exec", "--cwd", str(notes), "--verbose", "--json", READ_PROMPT)
+    finally:
+        cli.reasoning = None
     require(result.returncode == 0 and len(result.stdout.splitlines()) == 1, "exec did not write one JSON line")
     response = json.loads(result.stdout)
     require(response["reply"] == REPLY and response["provider"] is None and response["model"] == "legacy-model",
             "unexpected JSON result")
     require(response["usage"]["input_tokens"] == 20 and response["usage"]["output_tokens"] == 8,
             "JSON result did not report both model requests")
+    require(response["reasoning"] == f"{REASONING_TEXT}\n\n{REASONING_TEXT}"
+            and response["usage"]["reasoning_tokens"] == 4, "JSON result did not include both reasoning blocks")
     require('running tool "file_read"' in result.stderr and FILE_TEXT not in result.stderr
             and KEYS["legacy"] not in result.stderr, "stderr did not show tool progress safely")
     check_route(calls, "/legacy", "legacy-model", "legacy")

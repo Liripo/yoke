@@ -16,7 +16,9 @@ api_key = "$OPENAI_API_KEY"
 
 ## 交互终端
 
-在终端运行 `yoke` 打开对话界面。输入消息后按 Enter 发送，按 Ctrl+C 退出。
+在终端运行 `yoke` 打开对话界面。输入消息后按 Enter 发送。
+
+拖选对话或草稿中的文字，松开鼠标即可复制，也可以按 Ctrl+C 或 Ctrl+Insert。选中对话后，直接打字或用终端的粘贴快捷键，输入会回到草稿框。输入框中的 Ctrl+V 和 Shift+Insert 也能粘贴。没有选区时，Ctrl+C 退出。
 
 输入框为空时，按 ↑ 找回上一条消息或命令，再用 ↑↓ 浏览本次会话的输入历史。输入 `/` 查看命令。用 ↑↓ 选择候选，按 Tab 或 Enter 补全。命令完整时，按 Enter 执行。
 
@@ -46,9 +48,11 @@ api_key = "$OPENAI_API_KEY"
 yoke exec --provider openai --verbose '你好'
 ```
 
+服务返回思考文本时，`--json` 将它放在 `reasoning` 字段里，服务报告的思考用量出现在 `usage.reasoning_tokens`。普通文本模式下，`--verbose` 把思考内容写到 stderr，方便 stdout 直接接入管道。
+
 ## macOS 桌面
 
-在源码目录运行 `cargo install --locked --path . --features gui` 安装桌面应用，然后在要处理的目录运行 `yoke gui`。
+在源码目录运行 `cargo install --locked --path . --features gui` 安装桌面应用，然后在要处理的目录运行 `yoke-desktop`。
 
 桌面优先打开启动目录。点击 **添加项目** 选择本地文件夹。点击 **新建聊天** 在当前项目开始会话。侧栏的 **最近** 可以直接打开不同项目里的会话。模型工具在会话所属的项目目录执行。
 
@@ -68,4 +72,4 @@ Yoke 优先按服务返回的输出类型筛选，保留支持 `text` 输出的�
 
 点击底栏的圆环查看当前会话的上下文占用。读数在每轮模型回复后更新，随会话保存。有窗口容量数据时会同时显示占用比例。
 
-终端和桌面共用 `~/.yoke/sessions.sqlite3` 中的已完成对话。恢复时会带上此前的消息和回复，模型取当前配置，权限从 **Ask for approval** 开始。附件在已保存的聊天中显示文件名。恢复聊天后可重新添加需要继续讨论的文件。
+终端和桌面共用 `~/.yoke/sessions/<会话 ID>/logs/yoke.jsonl` 中的 Rig 会话日志。日志保存已完成的提问、回复、思考内容和工具调用摘要。`/resume` 恢复当前项目的会话，模型取当前配置，权限从 **Ask for approval** 开始。附件在已保存的聊天中显示文件名。恢复聊天后可重新添加需要继续讨论的文件。

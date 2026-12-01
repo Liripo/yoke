@@ -1,4 +1,4 @@
-import { batch, computed, effect, keymap, mount, nativeComponent, Scroll, setTheme, signal, Text, View, windowSize } from "nsh";
+import { batch, computed, effect, host, keymap, mount, nativeComponent, Scroll, setTheme, signal, Text, View, windowSize } from "nsh";
 import type { InputRef, ScrollRef } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { Conversation } from "yoke/native";
@@ -6,15 +6,17 @@ import { Conversation } from "yoke/native";
 const theme = {
   cssVars: {
     dark: {
-      background: "#272522",
+      background: "#3B404C",
       foreground: "#F3EDE3",
-      card: "#302D29",
+      card: "#4A505C",
       "card-foreground": "#F3EDE3",
-      muted: "#3C3630",
+      muted: "#515764",
       "muted-foreground": "#BDB2A4",
       primary: "#E8A989",
       "primary-foreground": "#271B11",
       "composer-prompt": "#F2D083",
+      "transcript-prompt": "#5A5F69",
+      "transcript-code": "#ABCEF8",
       border: "#655A50",
       input: "#655A50",
       ring: "#E8A989",
@@ -31,6 +33,8 @@ const theme = {
       primary: "#874411",
       "primary-foreground": "#FFF8EE",
       "composer-prompt": "#8D5900",
+      "transcript-prompt": "#EEE9DF",
+      "transcript-code": "#305E94",
       border: "#AD9D88",
       input: "#AD9D88",
       ring: "#874411",
@@ -44,7 +48,10 @@ type Status =
   | { kind: "ready" }
   | { kind: "sending" | "stopping"; prompt: string }
   | { kind: "notice"; tone: "neutral" | "warning" | "error"; message: string };
-type Entry = { kind: "message" | "command"; prompt: string; reply: string };
+type Entry =
+  | { kind: "command"; prompt: string; reply: string }
+  | { kind: "message"; prompt: string; reply: string; reasoning?: string; tools: ToolActivity[] };
+type ToolActivity = Awaited<ReturnType<Conversation["send"]>>["tools"][number];
 type Approval = { id: string; tool: string; summary: string };
 type SavedSessions = Awaited<ReturnType<Conversation["listSessions"]>>;
 type ModelCatalog = ReturnType<typeof Conversation.modelCatalog>;
@@ -168,15 +175,44 @@ function EntryBlock(props: { entry: Entry }) {
     </View>
   ) : (
     <View class="gap-4">
-      <View class="bg-card px-3 py-2">
-        <Text class="font-bold text-muted-foreground">你</Text>
+      <View class="bg-transcript-prompt px-3 py-2" accessibilityLabel="用户消息">
         <Text class="text-card-foreground">{props.entry.prompt}</Text>
       </View>
       <View class="px-3 gap-1">
+        <If when={props.entry.kind === "message" ? props.entry.reasoning : undefined}>
+          {(reasoning) => <Thinking text={reasoning()} />}
+        </If>
+        <ToolCalls tools={props.entry.kind === "message" ? props.entry.tools : []} />
         <Text class="font-bold text-primary">Yoke</Text>
-        <TextView markdown={props.entry.reply} />
+        <TextView
+          markdown={props.entry.reply}
+          classes={{ code: "text-transcript-code", codeBlock: "bg-card" }}
+          styles={{ code: { backgroundColor: "transparent" } }}
+        />
       </View>
     </View>
+  );
+}
+
+function Thinking(props: { text: string }) {
+  return (
+    <View class="mb-2 gap-1 text-muted-foreground">
+      <Text class="font-bold text-muted-foreground">思考</Text>
+      <Text class="text-muted-foreground">{props.text}</Text>
+    </View>
+  );
+}
+
+function ToolCalls(props: { tools: ToolActivity[] }) {
+  return (
+    <Each of={props.tools} key={(tool) => tool.index}>
+      {(tool) => (
+        <Text class={tool().success === false ? "text-destructive" : "text-muted-foreground"}>
+          • {tool().success == null ? "调用中" : tool().success ? "已完成" : "失败"} · {tool().name}
+          {tool().target ? ` · ${tool().target}` : ""}
+        </Text>
+      )}
+    </Each>
   );
 }
 
@@ -184,6 +220,8 @@ function Chat() {
   const conversation = new Conversation();
   const directory = Conversation.workingDirectory();
   const draft = signal("");
+  const streamingReasoning = signal("");
+  const streamingTools = signal<ToolActivity[]>([]);
   let submitted: string[] = [];
   const historyIndex = signal<number | undefined>(undefined);
   const history = signal<Entry[]>([]);
@@ -204,6 +242,12 @@ function Chat() {
 
   const busy = () => status().kind === "sending" || status().kind === "stopping";
   const locked = () => busy() || picker() !== undefined;
+  host.on("yoke.composer-input", (text) => {
+    if (!composer || locked() || typeof text !== "string") return;
+    transcript?.clearSelection();
+    edit(draft() + text);
+    composer.focus();
+  });
   const skillInput = computed(() => /^\/skills\s+\S*$/.test(draft()));
   const catalog = computed(() => {
     if (!skillInput()) return [];
@@ -359,7 +403,7 @@ function Chat() {
     const selected = modes[active()];
     if (selected) {
       permission.set(selected);
-      addEntry("command", "/permissions", `权限：${selected.label}`);
+      addEntry({ kind: "command", prompt: "/permissions", reply: `权限：${selected.label}` });
     }
     closePicker();
   }
@@ -399,7 +443,7 @@ function Chat() {
       return;
     }
     model.set(selected.kind === "model" ? { ...selected.option, provider: selected.option.provider ?? "" } : undefined);
-    addEntry("command", "/models", `模型：${currentModel()}`);
+    addEntry({ kind: "command", prompt: "/models", reply: `模型：${currentModel()}` });
     closePicker();
   }
 
@@ -466,8 +510,8 @@ function Chat() {
     }
   });
 
-  function addEntry(kind: Entry["kind"], prompt: string, reply: string) {
-    history.update((entries) => [...entries, { kind, prompt, reply }]);
+  function addEntry(entry: Entry) {
+    history.update((entries) => [...entries, entry]);
   }
 
   async function changeSession(request: "list" | "new" | { id: string }) {
@@ -490,7 +534,9 @@ function Chat() {
       batch(() => {
         submitted = messages.map(({ prompt }) => prompt);
         historyIndex.set(undefined);
-        history.set(messages.map(({ prompt, reply }) => ({ kind: "message", prompt, reply })));
+        history.set(messages.map(({ prompt, reply, reasoning, tools }) => ({
+          kind: "message", prompt, reply, reasoning: reasoning ?? undefined, tools,
+        })));
         model.set(undefined);
         configuredModel.set(Conversation.configuredModel());
         permission.set(modes[0]);
@@ -579,22 +625,36 @@ function Chat() {
           edit("");
           status.set({ kind: "ready" });
           const result = runCommand(line);
-          if (result !== undefined) addEntry("command", line, result);
+          if (result !== undefined) addEntry({ kind: "command", prompt: line, reply: result });
         });
         return;
       }
 
       batch(() => {
         edit("");
+        streamingReasoning.set("");
+        streamingTools.set([]);
         status.set({ kind: "sending", prompt });
       });
       const task = skill ? skill[2] || `使用 ${skill[1]} 技能。` : prompt;
       const selected = model();
-      const { reply, warning } = await conversation.send(task, selected?.model ?? "", permission().value, (request: Approval) => {
+      const { reply, reasoning, tools, warning } = await conversation.send(task, selected?.model ?? "", permission().value, (request: Approval) => {
         if (status().kind === "sending") approvals.update((requests) => [...requests, request]);
-      }, skill?.[1], prompt, selected?.provider ?? undefined);
+      }, skill?.[1], prompt, selected?.provider ?? undefined, undefined, undefined, (text) => {
+        if (status().kind === "sending") streamingReasoning.update((previous) => previous + text);
+      }, (tool) => {
+        if (status().kind === "sending") {
+          streamingTools.update((previous) => {
+            const next = previous.slice();
+            next[tool.index] = tool;
+            return next;
+          });
+        }
+      });
       batch(() => {
         approvals.set([]);
+        streamingReasoning.set("");
+        streamingTools.set([]);
         if (reply === undefined || reply === null) {
           edit(prompt);
           status.set({
@@ -604,12 +664,14 @@ function Chat() {
           });
           return;
         }
-        addEntry("message", prompt, reply);
+        addEntry({ kind: "message", prompt, reply, reasoning: reasoning ?? undefined, tools });
         status.set(warning ? { kind: "notice", tone: "warning", message: warning } : { kind: "ready" });
       });
     } catch (error: unknown) {
       batch(() => {
         approvals.set([]);
+        streamingReasoning.set("");
+        streamingTools.set([]);
         draft.set(prompt);
         const message = error instanceof Error ? error.message : String(error);
         status.set({ kind: "notice", tone: "error", message: `发送失败 · ${message}` });
@@ -625,13 +687,20 @@ function Chat() {
         <SessionHeader directory={directory} model={currentModel()} />
 
         <Scroll ref={transcript} class="min-h-0 flex-1">
-          <View class="gap-4 py-4" onLayout={() => transcript?.scrollToEnd({ animated: false })}>
+          <View selectable class="gap-4 py-4" onLayout={() => transcript?.scrollToEnd({ animated: false })}>
             <Each of={history()}>{(entry) => <EntryBlock entry={entry()} />}</Each>
             <If when={busy()}>
-              <View class="bg-card px-3 py-2">
-                <Text class="font-bold text-muted-foreground">你</Text>
+              <View class="bg-transcript-prompt px-3 py-2" accessibilityLabel="用户消息">
                 <Text class="text-card-foreground">{pendingPrompt()}</Text>
               </View>
+              <If when={!!streamingReasoning() || streamingTools().length > 0}>
+                <View class="px-3 gap-1">
+                  <If when={streamingReasoning()}>
+                    {(text) => <Thinking text={text()} />}
+                  </If>
+                  <ToolCalls tools={streamingTools()} />
+                </View>
+              </If>
             </If>
           </View>
         </Scroll>
@@ -643,7 +712,7 @@ function Chat() {
             <Text class="text-muted-foreground">Y 批准一次   N 拒绝</Text>
           </View>
         </If>
-        <If when={busy() && !approval()}>
+        <If when={busy() && !approval() && (!streamingReasoning() || status().kind === "stopping")}>
           <Text class="px-2 text-muted-foreground">{status().kind === "stopping" ? "正在中断…" : "Yoke 正在处理…"}</Text>
         </If>
         <If when={notice() !== undefined}>

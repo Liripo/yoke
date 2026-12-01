@@ -1,20 +1,23 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let entry = "ui/App.tsx";
+    println!("cargo:rerun-if-changed=build.rs");
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed={entry}");
-    let source = fs::read_to_string(entry)?;
-    let code = nsh_bundler::compile_module(entry, &source, &[])?;
-    fs::write(output.join("yoke-ui.js"), code)?;
-    #[cfg(feature = "gui")]
+    if !cfg!(feature = "tui-dev") {
+        let entry = "ui/App.tsx";
+        println!("cargo:rerun-if-changed={entry}");
+        let source = fs::read_to_string(entry)?;
+        let code = nsh_bundler::compile_module(entry, &source, &[])?;
+        fs::write(output.join("yoke-ui.js"), code)?;
+    }
+    #[cfg(all(feature = "gui", not(feature = "gui-dev")))]
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         bundle_gui(&output)?;
     }
     Ok(())
 }
 
-#[cfg(feature = "gui")]
+#[cfg(all(feature = "gui", not(feature = "gui-dev")))]
 fn bundle_gui(output: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
     use nsh_core::element::description::{ExportDescription, ExportKind, SetDescription};
 

@@ -1,15 +1,22 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use nsh_core::prelude::JsObject;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rig_core::{
+    conversation::{Aside, Author, Conversation as RigConversation},
+    message::{AssistantContent, AssistantMessage, Message, UserContent},
+};
+use rig_memory::{DirFiles, DirStore, Files, SessionMeta, Store};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::agent::ToolActivity;
 
 use super::{ContextUsage, Project};
 
@@ -47,6 +54,11 @@ pub struct Exchange {
     pub reply: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[prop(skip_none)]
     pub context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
@@ -67,11 +79,91 @@ pub(super) struct Transcript {
 
 struct SavedSession {
     id: String,
-    revision: i64,
+    revision: u64,
+}
+
+const LOG: &str = "yoke";
+const IDENTITY: &str = "yoke.session";
+const TURN: &str = "yoke.turn";
+
+#[derive(Deserialize, Serialize)]
+struct Identity {
+    workspace: Vec<u8>,
+    title: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct TurnMeta {
+    context: Option<ContextUsage>,
+    completed_at_ms: Option<u64>,
+    order: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tools: Vec<ToolActivity>,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectStatus {
+    #[default]
+    Active,
+    Archived,
+    Deleted,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ProjectRecord {
+    workspace: Vec<u8>,
+    status: ProjectStatus,
+    generation: i64,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Projects(Vec<ProjectRecord>);
+
+impl Projects {
+    fn status(&self, workspace: &[u8]) -> ProjectStatus {
+        self.record(workspace)
+            .map_or(ProjectStatus::Active, |record| record.status)
+    }
+
+    fn record(&self, workspace: &[u8]) -> Option<&ProjectRecord> {
+        self.0.iter().find(|record| record.workspace == workspace)
+    }
+
+    fn update(&mut self, workspace: &[u8], status: ProjectStatus, generation: i64) {
+        if let Some(record) = self
+            .0
+            .iter_mut()
+            .find(|record| record.workspace == workspace)
+        {
+            record.status = status;
+            record.generation = generation;
+        } else {
+            self.0.push(ProjectRecord {
+                workspace: workspace.to_vec(),
+                status,
+                generation,
+            });
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct SessionIndex {
+    workspace: Vec<u8>,
+    order: u64,
+    completed_at_ms: Option<u64>,
+    log_bytes: u64,
+}
+
+struct IndexedSession {
+    id: String,
+    title: String,
+    index: SessionIndex,
 }
 
 pub(super) struct SessionStore<'a> {
-    path: PathBuf,
+    root: PathBuf,
     workspace: &'a [u8],
 }
 
@@ -81,174 +173,119 @@ impl<'a> SessionStore<'a> {
             .filter(|home| !home.as_os_str().is_empty())
             .context("找不到用户主目录。")?;
         Ok(Self {
-            path: home.join(".yoke/sessions.sqlite3"),
+            root: home.join(".yoke/sessions"),
             workspace: cwd.as_os_str().as_encoded_bytes(),
         })
     }
 
     pub(super) fn list(&self) -> Result<Vec<SessionSummary>> {
-        let Some(mut database) = self.open_existing()? else {
-            return Ok(Vec::new());
-        };
-        let snapshot = database.transaction()?;
-        if self
-            .lifecycle(&snapshot)?
-            .is_some_and(|(state, _)| state != "active")
-        {
+        if self.projects()?.status(self.workspace) != ProjectStatus::Active {
             return Ok(Vec::new());
         }
-        let mut statement = snapshot.prepare(
-            "SELECT id, title FROM sessions WHERE workspace = ?1 ORDER BY revision DESC",
-        )?;
-        let sessions = statement.query_map([self.workspace], |row| {
-            Ok(SessionSummary {
-                id: row.get(0)?,
-                title: row.get(1)?,
+        Ok(self
+            .sessions()?
+            .into_iter()
+            .filter(|session| session.index.workspace == self.workspace)
+            .map(|session| SessionSummary {
+                id: session.id,
+                title: session.title,
             })
-        })?;
-        Ok(sessions.collect::<rusqlite::Result<_>>()?)
+            .collect())
     }
 
     pub(super) fn list_recent(&self) -> Result<Vec<RecentSession>> {
-        const LIMIT: usize = 10;
-        let Some(mut database) = self.open_existing()? else {
-            return Ok(Vec::new());
-        };
-        let snapshot = database.transaction()?;
-        let eligible = if table_exists(&snapshot, "project_lifecycle")? {
-            "WHERE NOT EXISTS (
-                SELECT 1 FROM project_lifecycle
-                WHERE project_lifecycle.workspace = sessions.workspace AND state != 'active'
-            )"
-        } else {
-            ""
-        };
-        let mut statement = snapshot.prepare(&format!(
-            "SELECT id, title, workspace, CASE WHEN json_valid(messages)
-                THEN json_extract(messages, '$[#-1].completed_at_ms') END
-             FROM sessions {eligible} ORDER BY revision DESC, rowid DESC"
-        ))?;
-        let mut rows = statement.query([])?;
-        let mut sessions = Vec::new();
-        while sessions.len() < LIMIT {
-            let Some(row) = rows.next()? else {
-                break;
-            };
-            if let Ok(path) = String::from_utf8(row.get(2)?) {
-                sessions.push(RecentSession {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                    project: Project::for_directory(Path::new(&path)),
-                    updated_at_ms: row
-                        .get::<_, Option<i64>>(3)?
-                        .and_then(|ms| u64::try_from(ms).ok()),
-                });
-            }
-        }
-        Ok(sessions)
+        let projects = self.projects()?;
+        Ok(self
+            .sessions()?
+            .into_iter()
+            .filter(|session| projects.status(&session.index.workspace) == ProjectStatus::Active)
+            .filter_map(|session| {
+                let path = std::str::from_utf8(&session.index.workspace).ok()?;
+                Some(RecentSession {
+                    id: session.id,
+                    title: session.title,
+                    project: Project::for_directory(Path::new(path)),
+                    updated_at_ms: session.index.completed_at_ms,
+                })
+            })
+            .take(10)
+            .collect())
     }
 
     pub(super) fn register_project(&self, adding: bool) -> Result<()> {
-        let mut database = self.open_for_write()?;
-        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        match self.lifecycle(&transaction)? {
-            Some((state, _)) if state == "deleted" && adding => {
-                transaction.execute(
-                    "UPDATE project_lifecycle SET state = 'active' WHERE workspace = ?1",
-                    [self.workspace],
-                )?;
-            }
-            lifecycle => {
-                active_generation(lifecycle)?;
-            }
-        }
-        self.insert_project(&transaction)?;
-        transaction.commit()?;
-        Ok(())
+        let _lock = self.lock()?;
+        let mut projects = self.projects()?;
+        let generation = match projects.record(self.workspace) {
+            Some(record) if record.status == ProjectStatus::Deleted && adding => record.generation,
+            record => active_generation(record)?,
+        };
+        projects.update(self.workspace, ProjectStatus::Active, generation);
+        self.write_projects(&projects)
     }
 
     pub(super) fn project_catalog(&self, launch: Option<&Path>) -> Result<ProjectCatalog> {
-        let mut active: BTreeSet<PathBuf> = launch.map(Path::to_owned).into_iter().collect();
-        let mut archived = Vec::new();
-        if let Some(mut database) = self.open_existing()? {
-            let snapshot = database.transaction()?;
-            let query = if table_exists(&snapshot, "projects")? {
-                "SELECT workspace FROM projects UNION SELECT workspace FROM sessions"
-            } else {
-                "SELECT DISTINCT workspace FROM sessions"
-            };
-            let mut statement = snapshot.prepare(query)?;
-            for workspace in statement.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
-                if let Ok(path) = String::from_utf8(workspace?) {
-                    active.insert(PathBuf::from(path));
-                }
-            }
-            if table_exists(&snapshot, "project_lifecycle")? {
-                let mut statement = snapshot.prepare(
-                    "SELECT workspace, state, CASE WHEN state = 'archived' THEN (
-                        SELECT COUNT(*) FROM sessions WHERE sessions.workspace = lifecycle.workspace
-                    ) ELSE 0 END, generation
-                     FROM project_lifecycle AS lifecycle WHERE state != 'active' ORDER BY workspace",
-                )?;
-                let mut rows = statement.query([])?;
-                while let Some(row) = rows.next()? {
-                    if let Ok(path) = String::from_utf8(row.get(0)?) {
-                        let path = Path::new(&path);
-                        active.remove(path);
-                        if row.get::<_, String>(1)? == "archived" {
-                            archived.push(ArchivedProject {
-                                project: Project::for_directory(path),
-                                chat_count: u64::try_from(row.get::<_, i64>(2)?)?,
-                                generation: row.get(3)?,
-                            });
-                        }
-                    }
-                }
+        let projects = self.projects()?;
+        let mut counts = BTreeMap::new();
+        let mut paths = BTreeSet::new();
+        for session in self.sessions()? {
+            if let Ok(path) = String::from_utf8(session.index.workspace) {
+                *counts.entry(path.clone()).or_insert(0) += 1;
+                paths.insert(path);
             }
         }
-        Ok(ProjectCatalog {
-            active: active
+        paths.extend(
+            projects
+                .0
                 .iter()
-                .map(|path| Project::for_directory(path))
-                .collect(),
-            archived,
-        })
+                .filter_map(|project| String::from_utf8(project.workspace.clone()).ok()),
+        );
+        paths.extend(launch.and_then(Path::to_str).map(str::to_owned));
+        let mut catalog = ProjectCatalog {
+            active: Vec::new(),
+            archived: Vec::new(),
+        };
+        for path in paths {
+            let record = projects.record(path.as_bytes());
+            let project = Project::for_directory(Path::new(&path));
+            match record.map_or(ProjectStatus::Active, |record| record.status) {
+                ProjectStatus::Active => catalog.active.push(project),
+                ProjectStatus::Archived => catalog.archived.push(ArchivedProject {
+                    project,
+                    chat_count: counts.get(&path).copied().unwrap_or_default(),
+                    generation: record.context("找不到已归档的项目。")?.generation,
+                }),
+                ProjectStatus::Deleted => {}
+            }
+        }
+        Ok(catalog)
     }
 
     pub(super) fn set_project_archived(&self, archived: bool, is_launch: bool) -> Result<()> {
-        let mut database = self.open_for_write()?;
-        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _lock = self.lock()?;
+        let mut projects = self.projects()?;
+        let record = projects.record(self.workspace);
+        let generation = record.map_or(0, |record| record.generation);
+        let status = projects.status(self.workspace);
         if archived {
-            if let Some((state, _)) = self.lifecycle(&transaction)? {
-                if state == "archived" {
-                    return Ok(());
-                }
-                ensure!(state != "deleted", "项目已删除。");
+            if status == ProjectStatus::Archived {
+                return Ok(());
             }
-            let known: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM projects WHERE workspace = ?1)
-                     OR EXISTS(SELECT 1 FROM sessions WHERE workspace = ?1)",
-                [self.workspace],
-                |row| row.get(0),
-            )?;
-            ensure!(is_launch || known, "找不到项目。");
-            self.insert_project(&transaction)?;
-            transaction.execute(
-                "INSERT INTO project_lifecycle (workspace, state, generation)
-                 VALUES (?1, 'archived', 0)
-                 ON CONFLICT(workspace) DO UPDATE SET state = 'archived'",
-                [self.workspace],
-            )?;
+            ensure!(status != ProjectStatus::Deleted, "项目已删除。");
+            ensure!(
+                is_launch
+                    || record.is_some()
+                    || self
+                        .sessions()?
+                        .iter()
+                        .any(|session| session.index.workspace == self.workspace),
+                "找不到项目。"
+            );
+            projects.update(self.workspace, ProjectStatus::Archived, generation);
         } else {
-            let restored = transaction.execute(
-                "UPDATE project_lifecycle SET state = 'active'
-                 WHERE workspace = ?1 AND state = 'archived'",
-                [self.workspace],
-            )?;
-            ensure!(restored == 1, "找不到已归档的项目。");
+            ensure!(status == ProjectStatus::Archived, "找不到已归档的项目。");
+            projects.update(self.workspace, ProjectStatus::Active, generation);
         }
-        transaction.commit()?;
-        Ok(())
+        self.write_projects(&projects)
     }
 
     pub(super) fn delete_archived_project(
@@ -256,69 +293,98 @@ impl<'a> SessionStore<'a> {
         expected_chats: u64,
         expected_generation: i64,
     ) -> Result<()> {
-        let mut database = self.open_for_write()?;
-        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (state, generation) = self
-            .lifecycle(&transaction)?
+        let _lock = self.lock()?;
+        let mut projects = self.projects()?;
+        let record = projects
+            .record(self.workspace)
             .context("找不到已归档的项目。")?;
-        ensure!(state == "archived", "只能永久删除已归档的项目。");
         ensure!(
-            generation == expected_generation,
+            record.status == ProjectStatus::Archived,
+            "只能永久删除已归档的项目。"
+        );
+        ensure!(
+            record.generation == expected_generation,
             "项目记录已变化。请刷新列表后重新确认。"
         );
-        let count: i64 = transaction.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE workspace = ?1",
-            [self.workspace],
-            |row| row.get(0),
-        )?;
+        let sessions: Vec<_> = self
+            .sessions()?
+            .into_iter()
+            .filter(|session| session.index.workspace == self.workspace)
+            .collect();
         ensure!(
-            u64::try_from(count)? == expected_chats,
+            sessions.len() as u64 == expected_chats,
             "项目会话数量已变化。请刷新列表后重新确认。"
         );
-        transaction.execute(
-            "DELETE FROM sessions WHERE workspace = ?1",
-            [self.workspace],
-        )?;
-        transaction.execute(
-            "DELETE FROM projects WHERE workspace = ?1",
-            [self.workspace],
-        )?;
-        transaction.execute(
-            "UPDATE project_lifecycle SET state = 'deleted', generation = generation + 1
-             WHERE workspace = ?1",
-            [self.workspace],
-        )?;
-        transaction.commit()?;
-        Ok(())
+        let generation = record
+            .generation
+            .checked_add(1)
+            .context("项目记录版本超出范围。")?;
+        for session in sessions {
+            let directory = self.root.join(session.id);
+            DirStore::open(&directory)?.destroy()?;
+            fs::remove_file(directory.join(".rig-memory.lock"))?;
+            fs::remove_dir(&directory)?;
+        }
+        projects.update(self.workspace, ProjectStatus::Deleted, generation);
+        self.write_projects(&projects)
     }
 
     pub(super) fn prepare_to_send(&self, transcript: &mut Transcript) -> Result<()> {
-        let lifecycle = match self.open_existing()? {
-            Some(database) => self.lifecycle(&database)?,
-            None => None,
-        };
-        transcript.project_generation = Some(transcript.check_generation(lifecycle)?);
+        let projects = self.projects()?;
+        transcript.project_generation =
+            Some(transcript.check_generation(projects.record(self.workspace))?);
         Ok(())
     }
 
     pub(super) fn load(&self, id: &str) -> Result<Transcript> {
-        let mut database = self.open_existing()?.context("找不到已保存的会话。")?;
-        let snapshot = database.transaction()?;
-        let generation = active_generation(self.lifecycle(&snapshot)?)?;
-        let (revision, messages): (i64, String) = snapshot
-            .query_row(
-                "SELECT revision, messages FROM sessions WHERE workspace = ?1 AND id = ?2",
-                params![self.workspace, id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?
-            .context("找不到已保存的会话。")?;
+        ensure!(valid_id(id), "找不到已保存的会话。");
+        let projects = self.projects()?;
+        let generation = active_generation(projects.record(self.workspace))?;
+        let store = DirStore::open(self.root.join(id))?;
+        let conversation = rig_memory::load(&store, LOG)?;
+        let identity = read_identity(&conversation).context("找不到已保存的会话。")?;
+        ensure!(identity.workspace == self.workspace, "找不到已保存的会话。");
+        let turn_meta = read_turns(&conversation);
+        let mut messages = Vec::new();
+        let mut entries = conversation.entries();
+        while let Some(entry) = entries.next() {
+            let Message::User { content } = entry.message else {
+                bail!("读取已保存的用户消息失败。");
+            };
+            let prompt = content
+                .iter()
+                .filter_map(UserContent::as_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let answer = entries.next().context("已保存的会话缺少回复。")?;
+            let Message::Assistant(reply) = answer.message else {
+                bail!("读取已保存的回复失败。");
+            };
+            let reasoning = reply
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    AssistantContent::Reasoning(reasoning) => Some(reasoning.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let meta = turn_meta.get(&answer.id);
+            messages.push(Exchange {
+                prompt,
+                reply: reply.text(),
+                reasoning: (!reasoning.is_empty()).then_some(reasoning),
+                tools: meta.map(|meta| meta.tools.clone()).unwrap_or_default(),
+                context: meta.and_then(|meta| meta.context),
+                completed_at_ms: meta.and_then(|meta| meta.completed_at_ms),
+            });
+        }
         Ok(Transcript {
-            messages: serde_json::from_str(&messages).context("读取已保存的消息")?,
+            messages,
             project_generation: Some(generation),
             saved: Some(SavedSession {
                 id: id.into(),
-                revision,
+                revision: conversation.revision(),
             }),
         })
     }
@@ -328,161 +394,235 @@ impl<'a> SessionStore<'a> {
             .messages
             .first()
             .context("会话中没有已完成的消息。")?;
-        let messages = serde_json::to_string(&transcript.messages)?;
-        let mut database = self.open_for_write()?;
-        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let generation = transcript.check_generation(self.lifecycle(&transaction)?)?;
-        let revision: i64 = transaction.query_row(
-            "SELECT COALESCE(MAX(revision), 0) + 1 FROM sessions",
-            [],
-            |row| row.get(0),
-        )?;
-        // Concurrent continuations may fork, but a deleted chat may not.
+        let _lock = self.lock()?;
+        let projects = self.projects()?;
+        let generation = transcript.check_generation(projects.record(self.workspace))?;
+        let sessions = self.sessions()?;
+        let latest = sessions.first().map_or(0, |session| session.index.order);
+        let mut order = rig_core::now_ms().max(latest.saturating_add(1));
+        let mut continuation = None;
         if let Some(saved) = &transcript.saved {
-            let exists: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE workspace = ?1 AND id = ?2)",
-                params![self.workspace, saved.id],
-                |row| row.get(0),
-            )?;
-            ensure!(exists, "已保存的会话已删除。请开始新的会话。");
-        }
-        let id = match &transcript.saved {
-            Some(saved)
-                if transaction.execute(
-                    "UPDATE sessions SET messages = ?1, revision = ?2
-                 WHERE workspace = ?3 AND id = ?4 AND revision = ?5",
-                    params![messages, revision, self.workspace, saved.id, saved.revision],
-                )? == 1 =>
-            {
-                saved.id.clone()
+            ensure!(
+                sessions
+                    .iter()
+                    .any(|session| session.id == saved.id
+                        && session.index.workspace == self.workspace),
+                "已保存的会话已删除。请开始新的会话。"
+            );
+            let store = DirStore::open(self.root.join(&saved.id))?;
+            let conversation = rig_memory::load(&store, LOG)?;
+            if conversation.revision() == saved.revision {
+                continuation = Some((saved.id.clone(), store, conversation));
             }
-            _ => transaction.query_row(
-                "INSERT INTO sessions (id, workspace, title, messages, revision)
-                 VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3, ?4) RETURNING id",
-                params![self.workspace, title(&first.prompt), messages, revision],
-                |row| row.get(0),
-            )?,
+        }
+        let (id, store, mut conversation) = match continuation {
+            Some(continuation) => continuation,
+            None => {
+                let id = Uuid::new_v4().simple().to_string();
+                let store = DirStore::open(self.root.join(&id))?;
+                let mut conversation = RigConversation::new();
+                let identity = Identity {
+                    workspace: self.workspace.to_vec(),
+                    title: title(&first.prompt),
+                };
+                conversation.add_aside(Aside::new(
+                    IDENTITY,
+                    Author::rig(),
+                    serde_json::to_value(identity)?,
+                ));
+                (id, store, conversation)
+            }
         };
-        transaction.commit()?;
+        let existing = conversation.messages().len() / 2;
+        for exchange in transcript.messages.iter().skip(existing) {
+            let mut content = Vec::new();
+            if let Some(reasoning) = &exchange.reasoning {
+                content.push(AssistantContent::reasoning(reasoning.clone()));
+            }
+            content.push(AssistantContent::text(exchange.reply.clone()));
+            conversation.push(Message::user(&exchange.prompt));
+            let id = conversation.push(Message::Assistant(AssistantMessage::new(content)));
+            let meta = TurnMeta {
+                context: exchange.context.clone(),
+                completed_at_ms: exchange.completed_at_ms,
+                order,
+                tools: exchange.tools.clone(),
+            };
+            conversation.add_aside(
+                Aside::new(TURN, Author::rig(), serde_json::to_value(meta)?).after(Some(id)),
+            );
+            order = order.saturating_add(1);
+        }
+        rig_memory::save(&store, LOG, &mut conversation)?;
         transcript.project_generation = Some(generation);
         transcript.saved = Some(SavedSession {
             id: id.clone(),
-            revision,
+            revision: conversation.revision(),
         });
+        if let Some(meta) = self.make_meta(&id, &conversation)? {
+            // The log is authoritative. A missing or stale listing can be rebuilt.
+            let _ = meta.write(&store);
+        }
         Ok(id)
     }
 
-    fn lifecycle(&self, database: &Connection) -> Result<Option<(String, i64)>> {
-        if !table_exists(database, "project_lifecycle")? {
-            return Ok(None);
+    fn sessions(&self) -> Result<Vec<IndexedSession>> {
+        let mut sessions = Vec::new();
+        let dirs = match fs::read_dir(&self.root) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(sessions),
+            result => result?,
+        };
+        for dir in dirs {
+            let dir = dir?;
+            let Some(id) = dir.file_name().into_string().ok().filter(|id| valid_id(id)) else {
+                continue;
+            };
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            let log = match self.log_bytes(&id) {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            let store = DirStore::open(dir.path())?;
+            let mut listing = SessionMeta::read(&store)
+                .and_then(index_from_meta)
+                .filter(|(_, index)| index.log_bytes == log);
+            if listing.is_none() {
+                listing = self
+                    .make_meta(&id, &rig_memory::load(&store, LOG)?)?
+                    .and_then(index_from_meta);
+            }
+            if let Some((title, index)) = listing {
+                sessions.push(IndexedSession { id, title, index });
+            }
         }
-        Ok(database
-            .query_row(
-                "SELECT state, generation FROM project_lifecycle WHERE workspace = ?1",
-                [self.workspace],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?)
+        sessions.sort_unstable_by(|a, b| {
+            b.index
+                .order
+                .cmp(&a.index.order)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(sessions)
     }
 
-    fn insert_project(&self, database: &Connection) -> Result<()> {
-        database.execute(
-            "INSERT OR IGNORE INTO projects (workspace) VALUES (?1)",
-            [self.workspace],
-        )?;
+    fn make_meta(&self, id: &str, conversation: &RigConversation) -> Result<Option<SessionMeta>> {
+        let Some(identity) = read_identity(conversation) else {
+            return Ok(None);
+        };
+        let Some(turn) = conversation
+            .asides()
+            .rev()
+            .find_map(|(_, aside)| aside.read::<TurnMeta>(TURN))
+        else {
+            return Ok(None);
+        };
+        let index = SessionIndex {
+            workspace: identity.workspace,
+            order: turn.order,
+            completed_at_ms: turn.completed_at_ms,
+            log_bytes: self.log_bytes(id)?,
+        };
+        Ok(Some(SessionMeta {
+            title: identity.title,
+            updated: turn.completed_at_ms.unwrap_or(turn.order),
+            messages: conversation.messages().len(),
+            listed: BTreeMap::from([(IDENTITY.into(), json!(index))]),
+            ..SessionMeta::default()
+        }))
+    }
+
+    fn log_bytes(&self, id: &str) -> std::io::Result<u64> {
+        Ok(fs::metadata(self.root.join(id).join("logs/yoke.jsonl"))?.len())
+    }
+
+    fn projects(&self) -> Result<Projects> {
+        match DirFiles::new(&self.root).read_file("projects.json") {
+            Ok(bytes) => serde_json::from_slice(&bytes).context("读取项目列表失败。"),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Projects::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn write_projects(&self, projects: &Projects) -> Result<()> {
+        DirFiles::new(&self.root).write_file("projects.json", &serde_json::to_vec(projects)?)?;
         Ok(())
     }
 
-    fn open_existing(&self) -> Result<Option<Connection>> {
-        match fs::metadata(&self.path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-        let database = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        database.busy_timeout(Duration::from_secs(1))?;
-        Ok(table_exists(&database, "sessions")?.then_some(database))
-    }
-
-    fn open_for_write(&self) -> Result<Connection> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
+    fn lock(&self) -> Result<fs::File> {
+        let mut directory = fs::DirBuilder::new();
+        directory.recursive(true);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
         }
-        match options.open(&self.path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
-        let database = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        database.busy_timeout(Duration::from_secs(1))?;
-        database.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                workspace BLOB NOT NULL,
-                title TEXT NOT NULL,
-                messages TEXT NOT NULL,
-                revision INTEGER NOT NULL
-            ) STRICT;
-            CREATE INDEX IF NOT EXISTS sessions_workspace_revision
-            ON sessions(workspace, revision DESC);
-            CREATE INDEX IF NOT EXISTS sessions_revision ON sessions(revision);
-            CREATE TABLE IF NOT EXISTS projects (workspace BLOB PRIMARY KEY) STRICT;
-            CREATE TABLE IF NOT EXISTS project_lifecycle (
-                workspace BLOB PRIMARY KEY,
-                state TEXT NOT NULL CHECK (state IN ('active', 'archived', 'deleted')),
-                generation INTEGER NOT NULL
-            ) STRICT;",
-        )?;
-        Ok(database)
+        directory.create(&self.root)?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.root.join(".yoke.lock"))?;
+        lock.lock()?;
+        Ok(lock)
     }
 }
 
 impl Transcript {
-    fn check_generation(&self, lifecycle: Option<(String, i64)>) -> Result<i64> {
-        let generation = active_generation(lifecycle)?;
+    fn check_generation(&self, record: Option<&ProjectRecord>) -> Result<i64> {
+        let generation = active_generation(record)?;
         ensure!(
             self.project_generation
-                .is_none_or(|previous| previous == generation),
-            "项目已重新添加。请开始新的会话。"
+                .is_none_or(|saved| saved == generation),
+            "项目记录已删除。请开始新的会话。"
         );
         Ok(generation)
     }
 }
 
-fn active_generation(lifecycle: Option<(String, i64)>) -> Result<i64> {
-    match lifecycle {
-        Some((state, _)) if state == "archived" => bail!("项目已归档。请先恢复项目。"),
-        Some((state, _)) if state == "deleted" => bail!("项目已删除。请重新添加项目。"),
-        Some((_, generation)) => Ok(generation),
+fn active_generation(record: Option<&ProjectRecord>) -> Result<i64> {
+    match record {
+        Some(record) if record.status == ProjectStatus::Archived => bail!("项目已归档。"),
+        Some(record) if record.status == ProjectStatus::Deleted => bail!("项目已删除。"),
+        Some(record) => Ok(record.generation),
         None => Ok(0),
     }
 }
 
-fn table_exists(database: &Connection, table: &str) -> Result<bool> {
-    Ok(database.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
-        [table],
-        |row| row.get(0),
-    )?)
+fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn read_identity(conversation: &RigConversation) -> Option<Identity> {
+    conversation
+        .asides()
+        .find_map(|(_, aside)| aside.read(IDENTITY))
+}
+
+fn read_turns(
+    conversation: &RigConversation,
+) -> BTreeMap<rig_core::conversation::MessageId, TurnMeta> {
+    conversation
+        .asides()
+        .filter_map(|(_, aside)| Some((aside.after?, aside.read(TURN)?)))
+        .collect()
+}
+
+fn index_from_meta(meta: SessionMeta) -> Option<(String, SessionIndex)> {
+    let index = serde_json::from_value(meta.listed.get(IDENTITY)?.clone()).ok()?;
+    Some((meta.title, index))
 }
 
 fn title(prompt: &str) -> String {
-    let title: String = prompt
-        .split_whitespace()
-        .flat_map(|word| word.chars().chain([' ']))
-        .take(80)
-        .collect();
+    let title = rig_memory::title_of(prompt);
     if title.is_empty() {
         "会话".into()
     } else {
-        title.trim_end().into()
+        title
     }
 }
 
@@ -515,7 +655,7 @@ mod tests {
 
         fn store<'a>(&self, workspace: &'a [u8]) -> SessionStore<'a> {
             SessionStore {
-                path: self.0.join(".yoke/sessions.sqlite3"),
+                root: self.0.join(".yoke/sessions"),
                 workspace,
             }
         }
@@ -531,41 +671,28 @@ mod tests {
         Exchange {
             prompt: prompt.into(),
             reply: reply.into(),
+            reasoning: None,
+            tools: Vec::new(),
             context: None,
             completed_at_ms: None,
         }
     }
 
     #[test]
-    fn lists_registered_projects_and_workspaces_from_older_databases_once() {
+    fn lists_registered_projects_and_workspaces_with_sessions_once() {
         let scratch = Scratch::new();
         let previous = scratch.store(b"/previous");
         let registered = scratch.store(b"/registered");
         assert!(registered.project_catalog(None).unwrap().active.is_empty());
 
-        fs::create_dir_all(previous.path.parent().unwrap()).unwrap();
-        let legacy = Connection::open(&previous.path).unwrap();
-        legacy
-            .execute_batch(
-                "CREATE TABLE sessions (
-                id TEXT PRIMARY KEY, workspace BLOB NOT NULL, title TEXT NOT NULL,
-                messages TEXT NOT NULL, revision INTEGER NOT NULL
-            ) STRICT;",
-            )
-            .unwrap();
         let first = exchange("Earlier question", "Earlier answer");
-        legacy
-            .execute(
-                "INSERT INTO sessions VALUES ('legacy', ?1, ?2, ?3, 1)",
-                params![
-                    previous.workspace,
-                    first.prompt,
-                    serde_json::to_string(&[first.clone()]).unwrap()
-                ],
-            )
+        let id = previous
+            .save(&mut Transcript {
+                messages: vec![first.clone()],
+                ..Transcript::default()
+            })
             .unwrap();
-        drop(legacy);
-        assert_eq!(previous.load("legacy").unwrap().messages, [first]);
+        assert_eq!(previous.load(&id).unwrap().messages, [first]);
         let catalog = registered.project_catalog(None).unwrap();
         assert_eq!(
             catalog
@@ -715,7 +842,7 @@ mod tests {
         let directory = Path::new("/launch");
         let catalog = project.project_catalog(Some(directory)).unwrap();
         assert_eq!(catalog.active[0].path, "/launch");
-        assert!(!project.path.exists());
+        assert!(!project.root.exists());
         assert!(project.set_project_archived(true, false).is_err());
 
         project.set_project_archived(true, true).unwrap();
@@ -746,7 +873,7 @@ mod tests {
         let scratch = Scratch::new();
         let store = scratch.store(b"/workspace");
         assert!(store.list().unwrap().is_empty());
-        assert!(!store.path.exists());
+        assert!(!store.root.exists());
         let first = exchange("/skill explain What\n  changed?", "Some changes.");
         let mut transcript = Transcript {
             messages: vec![first.clone()],
@@ -768,6 +895,13 @@ mod tests {
                 used_tokens: 1_234,
                 window_tokens: Some(32_768),
             }),
+            reasoning: Some("Model reasoning".into()),
+            tools: vec![ToolActivity {
+                index: 0,
+                name: "file_read".into(),
+                target: Some("README.md".into()),
+                success: Some(true),
+            }],
             ..exchange("Can you elaborate?", "Of course.")
         };
         restored.messages.push(followup.clone());
@@ -784,8 +918,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&store.path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600);
+            let mode = fs::metadata(&store.root).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            let log = fs::read_to_string(store.root.join(&id).join("logs/yoke.jsonl")).unwrap();
+            assert!(log.lines().next().unwrap().contains(rig_memory::FORMAT));
         }
     }
 
@@ -795,30 +931,20 @@ mod tests {
         let first = scratch.store(b"/first");
         let second = scratch.store(b"/second");
         assert!(first.list_recent().unwrap().is_empty());
-        assert!(!first.path.exists());
+        assert!(!first.root.exists());
 
-        let database = first.open_for_write().unwrap();
-        database
-            .execute("DROP INDEX sessions_revision", [])
+        let older_id = first
+            .save(&mut Transcript {
+                messages: vec![exchange("Earlier question", "Earlier reply")],
+                ..Transcript::default()
+            })
             .unwrap();
-        let legacy_messages = vec![exchange("Legacy question", "Legacy reply")];
-        let messages = serde_json::to_string(&legacy_messages).unwrap();
-        for (id, workspace) in [
-            ("legacy-first", first.workspace),
-            ("legacy-second", second.workspace),
-        ] {
-            database
-                .execute(
-                    "INSERT INTO sessions (id, workspace, title, messages, revision)
-                     VALUES (?1, ?2, 'Legacy question', ?3, 7)",
-                    params![id, workspace, messages],
-                )
-                .unwrap();
-        }
-        drop(database);
-        let legacy = first.list_recent().unwrap();
-        assert_eq!(legacy[0].id, "legacy-second");
-        assert_eq!(legacy[1].id, "legacy-first");
+        second
+            .save(&mut Transcript {
+                messages: vec![exchange("Earlier second project question", "Earlier reply")],
+                ..Transcript::default()
+            })
+            .unwrap();
 
         let mut expected = Vec::new();
         for index in 0..10 {
@@ -843,11 +969,11 @@ mod tests {
             assert_eq!(store.load(&session.id).unwrap().messages[0].prompt, prompt);
         }
 
-        let mut reopened = first.load("legacy-first").unwrap();
+        let mut reopened = first.load(&older_id).unwrap();
         reopened.messages.push(exchange("Followup", "New reply"));
-        assert_eq!(first.save(&mut reopened).unwrap(), "legacy-first");
+        assert_eq!(first.save(&mut reopened).unwrap(), older_id);
         let updated = second.list_recent().unwrap();
-        assert_eq!(updated[0].id, "legacy-first");
+        assert_eq!(updated[0].id, older_id);
         assert_eq!(updated[0].project.name, "first");
         assert!(second.load(&updated[0].id).is_err());
         assert_eq!(second.list().unwrap().len(), 6);

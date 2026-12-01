@@ -1,16 +1,20 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     env,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Write},
     rc::Rc,
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
 use nsh_core::{Command, JsonValue};
+#[cfg(not(feature = "tui-dev"))]
+use nsh_platform_tui::Bundle;
 use nsh_platform_tui::{
-    AppOptions, AppView, Bundle, ColorDepth, CursorStyle, Input, Modifiers, MouseButton,
+    AppOptions, AppView, ColorDepth, CursorStyle, Handled, Input, Modifiers, MouseButton,
     MouseInput, MouseKind, NativeComponent, RunEvent,
 };
 use ratatui::crossterm::{
@@ -22,26 +26,14 @@ use ratatui::crossterm::{
     execute,
 };
 use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
+use terminal_colorsaurus::{QueryOptions, ThemeMode, color_palette};
 
-pub fn run(dev: bool) -> Result<()> {
-    #[cfg(not(feature = "tui-dev"))]
-    ensure!(
-        !dev,
-        "terminal hot reload requires a build with `--features tui-dev`"
-    );
+pub fn run() -> Result<()> {
     ensure!(
         io::stdin().is_terminal() && io::stdout().is_terminal(),
         "the TUI requires an interactive terminal. Run `yoke exec --help` for command-line usage"
     );
     let mut options = AppOptions::default();
-    let light_background = env::var("COLORFGBG")
-        .ok()
-        .and_then(|value| value.rsplit(';').next()?.parse::<u8>().ok())
-        .is_some_and(|background| matches!(background, 7 | 9..=15));
-    if light_background {
-        options.capabilities.background = nsh_core::platform::ColorScheme::Light;
-    }
-    options.capabilities.background_color = Some([if light_background { 255 } else { 0 }; 3]);
     if env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
         options.capabilities.colors = ColorDepth::Monochrome;
     } else if env::var("TERM")
@@ -51,7 +43,41 @@ pub fn run(dev: bool) -> Result<()> {
     {
         options.capabilities.colors = ColorDepth::Ansi256;
     }
+    let palette = (options.capabilities.colors != ColorDepth::Monochrome)
+        .then(|| {
+            let mut query = QueryOptions::default();
+            query.timeout = Duration::from_millis(150);
+            color_palette(query).ok()
+        })
+        .flatten();
+    let light_background = palette.as_ref().map_or_else(
+        || {
+            env::var("COLORFGBG")
+                .ok()
+                .and_then(|value| value.rsplit(';').next()?.parse::<u8>().ok())
+                .is_some_and(|background| matches!(background, 7 | 9..=15))
+        },
+        |palette| palette.theme_mode() == ThemeMode::Light,
+    );
+    if light_background {
+        options.capabilities.background = nsh_core::platform::ColorScheme::Light;
+    }
+    let (background, foreground) = match palette {
+        Some(palette) => (
+            palette.background.scale_to_8bit().into(),
+            palette.foreground.scale_to_8bit().into(),
+        ),
+        None if light_background => ([250, 247, 240], [40, 34, 28]),
+        None => ([59, 64, 76], [243, 237, 227]),
+    };
+    options.capabilities.background_color = Some(background);
+    options.capabilities.foreground_color = Some(foreground);
     options.ui_sets.push(yoke::registry());
+    let clipboard = Arc::new(TerminalClipboard {
+        remote: env::var_os("SSH_CONNECTION").is_some_and(|value| !value.is_empty()),
+        ..TerminalClipboard::default()
+    });
+    options.clipboard = Some(clipboard.clone());
     #[cfg(feature = "tui-dev")]
     let sets = options.ui_sets.clone();
     let monochrome = options.capabilities.colors == ColorDepth::Monochrome;
@@ -68,18 +94,93 @@ pub fn run(dev: bool) -> Result<()> {
         )
         .map_err(anyhow::Error::msg)?;
     #[cfg(feature = "tui-dev")]
-    if dev {
-        return crate::ui_dev::run("ui/App.tsx", &sets, None, |url| {
+    {
+        crate::ui_dev::run("ui/App.tsx", &sets, None, |url| {
             surface
                 .connect_dev_server(url)
                 .context("connect the terminal development server")?;
-            run_terminal(surface, true)
-        });
+            run_terminal(surface, &clipboard)
+        })
     }
-    surface.load(Bundle::source(
-        include_str!(concat!(env!("OUT_DIR"), "/yoke-ui.js")).into(),
-    ))?;
-    run_terminal(surface, false)
+    #[cfg(not(feature = "tui-dev"))]
+    {
+        surface.load(Bundle::source(
+            include_str!(concat!(env!("OUT_DIR"), "/yoke-ui.js")).into(),
+        ))?;
+        run_terminal(surface, &clipboard)
+    }
+}
+
+#[derive(Default)]
+struct TerminalClipboard {
+    system: Mutex<Option<arboard::Clipboard>>,
+    memory: MemoryClipboard,
+    remote: bool,
+    pending: Mutex<Option<String>>,
+}
+
+impl TerminalClipboard {
+    fn with_system<T>(
+        &self,
+        operation: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>,
+    ) -> Result<T, arboard::Error> {
+        let mut clipboard = self
+            .system
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        // Keep the handle alive while the TUI owns the clipboard on Linux.
+        if clipboard.is_none() {
+            *clipboard = Some(arboard::Clipboard::new()?);
+        }
+        operation(clipboard.as_mut().expect("clipboard is initialized"))
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let text = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(text) = text {
+            let mut stdout = io::stdout().lock();
+            write!(stdout, "\x1b]52;c;{}\x07", STANDARD.encode(text))?;
+            stdout.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl ClipboardBackend for TerminalClipboard {
+    fn text(&self) -> Option<String> {
+        if self.remote {
+            return self.memory.text();
+        }
+        match self.with_system(arboard::Clipboard::get_text) {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable) => None,
+            Err(_) => self.memory.text(),
+        }
+    }
+
+    fn set_text(&self, text: Option<String>) {
+        let use_terminal = self.remote
+            || self
+                .with_system(|clipboard| match &text {
+                    Some(text) => clipboard.set_text(text.as_str()),
+                    None => clipboard.clear(),
+                })
+                .is_err();
+        if use_terminal {
+            *self
+                .pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = text
+                .as_ref()
+                .filter(|text| !text.is_empty() && text.len() <= 64 * 1024)
+                .cloned();
+        }
+        self.memory.set_text(text);
+    }
 }
 
 struct ComposerBackground {
@@ -121,34 +222,57 @@ impl NativeComponent for ComposerBackground {
     }
 }
 
-fn run_terminal(mut surface: AppView, dev: bool) -> Result<()> {
+fn run_terminal(mut surface: AppView, clipboard: &TerminalClipboard) -> Result<()> {
+    const POLL_INTERVAL: Duration = Duration::from_millis(16);
     let app_error = Rc::new(RefCell::new(None));
-    if !dev {
+    if !cfg!(feature = "tui-dev") {
         let reported = Rc::clone(&app_error);
         surface.on_app_error(move |error| {
             *reported.borrow_mut() = Some(io::Error::other(error.to_string()));
         });
     }
-    let cursor_style = Rc::new(Cell::new(None));
-    let requested = Rc::clone(&cursor_style);
-    surface.on_cursor_style_changed(move |style| requested.set(Some(style)));
     let mut terminal = ratatui::try_init().context("open terminal")?;
     let result = (|| {
         execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
-        nsh_platform_tui::run_app(&mut terminal, &mut surface, |timeout| {
+        let mut redraw = true;
+        let mut cursor_style = CursorStyle::Default;
+        loop {
+            if redraw
+                || surface
+                    .next_frame_deadline()
+                    .is_some_and(|due| due <= Instant::now())
+            {
+                surface.draw_terminal(&mut terminal)?;
+                redraw = false;
+            }
             if let Some(error) = app_error.borrow_mut().take() {
                 return Err(error);
             }
-            if let Some(style) = cursor_style.take() {
-                let style = match style {
-                    CursorStyle::Bar => SetCursorStyle::SteadyBlock,
+            if surface.exit_requested() {
+                return Ok(());
+            }
+            if cursor_style != surface.cursor_style() {
+                cursor_style = surface.cursor_style();
+                let style = match cursor_style {
+                    CursorStyle::Bar => SetCursorStyle::BlinkingBar,
                     _ => SetCursorStyle::DefaultUserShape,
                 };
                 execute!(io::stdout(), style)?;
             }
-            poll(timeout)
-        })
+            clipboard.flush()?;
+            let wait = surface.next_frame_deadline().map_or(POLL_INTERVAL, |due| {
+                due.saturating_duration_since(Instant::now())
+                    .min(POLL_INTERVAL)
+            });
+            match poll(wait)? {
+                RunEvent::Input(input) => handle_input(&mut surface, input),
+                RunEvent::Redraw => redraw = true,
+                RunEvent::Exit => return Ok(()),
+                _ => {}
+            }
+        }
     })();
+    surface.stop();
     let reset_input = execute!(
         io::stdout(),
         DisableBracketedPaste,
@@ -160,6 +284,49 @@ fn run_terminal(mut surface: AppView, dev: bool) -> Result<()> {
         .and(reset_input)
         .and(restore)
         .context("run terminal chat")
+}
+
+fn handle_input(surface: &mut AppView, input: Input) {
+    let mouse_release = matches!(
+        &input,
+        Input::Mouse(mouse) if matches!(mouse.kind, MouseKind::Up(MouseButton::Left))
+    );
+    let draft_text = match &input {
+        Input::Key {
+            key,
+            modifiers,
+            release: false,
+        } if !modifiers.ctrl
+            && !modifiers.alt
+            && !modifiers.cmd
+            && key.chars().count() == 1
+            && !key.starts_with(char::is_control) =>
+        {
+            Some(key.clone())
+        }
+        Input::Paste(text) => Some(text.clone()),
+        _ => None,
+    };
+    match surface.handle(input) {
+        Handled::Yes if mouse_release => {
+            // NSH copies a nonempty selection on Ctrl+Insert without quitting
+            // when the release only completed a click.
+            surface.handle(Input::Key {
+                key: "Insert".into(),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                release: false,
+            });
+        }
+        Handled::Ignored if let Some(text) = draft_text => {
+            let _ = surface
+                .host()
+                .send("yoke.composer-input", JsonValue::String(text));
+        }
+        _ => {}
+    }
 }
 
 fn modifiers(keys: KeyModifiers) -> Modifiers {
@@ -183,10 +350,6 @@ fn poll(timeout: Duration) -> io::Result<RunEvent> {
         Event::Paste(value) => Input::Paste(value),
         Event::Key(key) => {
             let modifiers = modifiers(key.modifiers);
-            if modifiers.ctrl && key.code == KeyCode::Char('c') && key.kind != KeyEventKind::Release
-            {
-                return Ok(RunEvent::Exit);
-            }
             let name = match key.code {
                 KeyCode::Char(ch) => ch.to_string(),
                 KeyCode::Backspace => "Backspace".into(),

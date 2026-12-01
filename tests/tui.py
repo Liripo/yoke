@@ -3,6 +3,7 @@
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,7 @@ import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -33,11 +35,11 @@ class Terminal:
         require(result.returncode == 0, result.stderr.strip() or f"tmux {args[0]} failed")
         return result.stdout.strip()
 
-    def start(self, *args):
+    def start(self):
         env = {**self.cli.env, "TERM": "tmux-256color"}
         self.run(
             "new-session", "-d", "-s", "verify", "-x", "108", "-y", "30", "-c", str(self.cli.cwd),
-            "/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()), str(self.cli.binary), *args,
+            "/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()), str(self.cli.binary),
         )
         self.run("set-option", "-w", "remain-on-exit", "on")
 
@@ -46,6 +48,10 @@ class Terminal:
 
     def type(self, text):
         self.run("send-keys", "-l", "--", text)
+
+    def paste(self, text):
+        self.run("set-buffer", "-b", "yoke-test-paste", "--", text)
+        self.run("paste-buffer", "-d", "-p", "-b", "yoke-test-paste")
 
     def key(self, key):
         self.run("send-keys", key)
@@ -92,6 +98,62 @@ def check_empty_composer(screen, height):
     require(set(top) == {"─"}, "the composer is missing its top border")
     require(lines[row + 1 : row + height] == [""] * (height - 1), "unexpected composer height")
     require(lines[row + height] == top, "the composer is missing its bottom border")
+
+
+def exercise_clipboard(terminal, cli, endpoint):
+    cli.legacy_config(endpoint)
+    terminal.start()
+    terminal.expect("输入消息")
+    before = len(cli.requests)
+    terminal.paste("粘贴第一行\n粘贴第二行")
+    terminal.expect("› 粘贴第一行\n粘贴第二行")
+    # The Linux pane starts without a display, so the test uses Yoke's
+    # in-process fallback without replacing the user's clipboard.
+    if sys.platform.startswith("linux"):
+        terminal.key("S-Left")
+        terminal.key("C-c")
+        terminal.key("Right")
+        terminal.key("C-v")
+        terminal.expect("› 粘贴第一行\n粘贴第二行行")
+    require(len(cli.requests) == before, "pasting submitted the draft")
+    exit_terminal(terminal)
+
+
+def exercise_mouse_selection(terminal, cli, endpoint):
+    cli.legacy_config(endpoint)
+    # A disposable tmux server receives OSC 52 without touching the system clipboard.
+    cli.env["SSH_CONNECTION"] = "127.0.0.1 12345 127.0.0.1 22"
+    try:
+        terminal.start()
+        terminal.run("set-option", "-s", "set-clipboard", "on")
+        terminal.expect("输入消息")
+        before = len(cli.requests)
+        terminal.submit("Select part of the reply")
+        terminal.expect(f"Yoke\n{REPLY}", requests=before + 1, timeout=25)
+        screen = terminal.run("capture-pane", "-p")
+        require(not re.search(r"(?m)^\s*你\s*$", screen), "the prompt has a visible speaker label")
+        row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if REPLY in line)
+        start = line.index(REPLY) + 1
+        end = start + 6
+        drag = f"\x1b[<0;{start};{row}M\x1b[<32;{end};{row}M\x1b[<0;{end};{row}m"
+        terminal.type(drag)
+        deadline = time.monotonic() + 5
+        while not terminal.run("list-buffers", "-F", "#{buffer_sample}") and time.monotonic() < deadline:
+            time.sleep(0.05)
+        copied = terminal.run("show-buffer")
+        require(copied.startswith(REPLY[:3]) and copied != REPLY, f"unexpected drag selection: {copied!r}")
+
+        terminal.type("中文x")
+        terminal.expect("› 中文x")
+        terminal.key("C-v")
+        terminal.expect(f"› 中文x{copied}")
+        terminal.type(drag)
+        terminal.paste("后续")
+        terminal.expect(f"› 中文x{copied}后续")
+        require(len(cli.requests) == before + 1, "restoring focus submitted the draft")
+        exit_terminal(terminal)
+    finally:
+        cli.env.pop("SSH_CONNECTION", None)
 
 
 def exercise(terminal, cli, endpoint):
@@ -196,7 +258,8 @@ def exercise(terminal, cli, endpoint):
     terminal.key("Tab")
     terminal.expect("\n› /skills shared\n")
     terminal.submit("Write a fixture note")
-    terminal.expect(f"你\n/skills shared Write a fixture note\n\nYoke\n{REPLY}", requests=4, timeout=25)
+    terminal.expect("• 已完成 · file_write · allowed.txt", requests=4, timeout=25)
+    terminal.expect(f"Yoke\n{REPLY}")
     request = cli.requests[2]
     VERIFY["check_route"](cli.requests[2:], "/legacy", "fixture-next-model", "legacy")
     require(request["fixture_read"], "selected project skill did not reach the model")
@@ -211,7 +274,7 @@ def exercise(terminal, cli, endpoint):
     terminal.expect("\n› Summarize\n")
     terminal.key("Up")
     terminal.submit(" the result")
-    terminal.expect(f"你\nSummarize the result\n\nYoke\n{REPLY}", requests=5, timeout=25)
+    terminal.expect(f"Summarize the result\n\nYoke\n{REPLY}", requests=5, timeout=25)
     require(cli.requests[4]["fixture_read"], "the next turn lost the skill turn's context")
     terminal.key("Up")
     terminal.expect("\n› Summarize the result\n")
@@ -235,9 +298,12 @@ def exercise(terminal, cli, endpoint):
         before = len(cli.requests)
         terminal.submit(prompt)
         terminal.expect("需要批准 · shell", requests=before + 1, timeout=25)
+        terminal.expect(f"• 调用中 · shell · touch {marker}")
         require(not (cli.cwd / marker).exists(), "command started before approval")
         terminal.key(decision)
-        terminal.expect(f"你\n{prompt}\n\nYoke\n{REPLY}", requests=before + 2, timeout=25)
+        status = "已完成" if decision == "y" else "失败"
+        terminal.expect(f"• {status} · shell · touch {marker}", requests=before + 2, timeout=25)
+        terminal.expect(f"Yoke\n{REPLY}")
         result = (cli.requests[-1]["tool_results"] or "").lower()
         if decision == "n":
             require("refused" in result and not (cli.cwd / marker).exists(), "denial did not stop the command")
@@ -278,7 +344,7 @@ def exercise(terminal, cli, endpoint):
     screen = terminal.expect("Ask for approval", absent="权限：Read Only")
     require("legacy-model" in screen.splitlines()[0], "resume did not show the current model in the header")
     terminal.submit("Continue the earlier conversation")
-    terminal.expect(f"你\nContinue the earlier conversation\n\nYoke\n{REPLY}", requests=before + 1, timeout=25)
+    terminal.expect(f"Continue the earlier conversation\n\nYoke\n{REPLY}", requests=before + 1, timeout=25)
     require(cli.requests[before]["prompt_received"], "the resumed conversation did not send its saved context")
     VERIFY["check_route"](cli.requests[before:], "/legacy", "legacy-model", "legacy")
     terminal.submit("/new")
@@ -328,6 +394,52 @@ def select_model(terminal, cli, endpoint):
     exit_terminal(terminal)
 
 
+def exercise_reasoning(terminal, cli, endpoint):
+    cli.legacy_config(endpoint)
+    text = VERIFY["REASONING_TEXT"]
+    prompt = "Show the reasoning before the reply"
+    gate = threading.Event()
+    cli.reasoning = text
+    cli.reasoning_gate = gate
+    cli.reply_text = f"{REPLY} `fixture.rs`"
+    try:
+        terminal.start()
+        terminal.expect("输入消息")
+        terminal.submit(prompt)
+        terminal.expect(text, absent=REPLY, timeout=8)
+        gate.set()
+        terminal.expect(f"Yoke\n{REPLY} fixture.rs", timeout=12)
+        exit_terminal(terminal)
+        terminal.close()
+
+        root = cli.config.parent / "sessions"
+        logs = list(root.glob("*/logs/yoke.jsonl"))
+        records = [
+            [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            for log in logs
+        ]
+        require(any(
+            row and row[0].get("format") == "rig-session/4"
+            and text in json.dumps(row, ensure_ascii=False)
+            for row in records
+        ), "the reasoning was not written to a native Rig JSONL log")
+        require(not (cli.config.parent / "sessions.sqlite3").exists(), "Yoke created a SQLite session database")
+
+        terminal.start()
+        terminal.expect("输入消息")
+        terminal.submit("/resume")
+        terminal.expect(f"› {prompt}")
+        terminal.key("Enter")
+        terminal.expect(f"思考\n{text}")
+        terminal.expect(f"Yoke\n{REPLY} fixture.rs")
+        exit_terminal(terminal)
+    finally:
+        gate.set()
+        cli.reasoning = None
+        cli.reasoning_gate = None
+        cli.reply_text = REPLY
+
+
 def cancel_waiting_response(terminal, cli):
     started = threading.Event()
     finish = threading.Event()
@@ -371,7 +483,7 @@ def exercise_hot_reload(terminal, cli):
     source = (ROOT / "ui/App.tsx").read_text(encoding="utf-8")
     entry.write_text(source, encoding="utf-8")
 
-    terminal.start("--dev")
+    terminal.start()
     terminal.expect("输入消息")
     terminal.submit("/status")
     terminal.expect("模型：模型未就绪")
@@ -411,9 +523,15 @@ def main():
                 print("PASS TUI hot reload preserves the draft and transcript and recovers from a build error")
                 return
             with VERIFY["responses_server"](cli.requests, cli) as endpoint:
+                exercise_clipboard(terminal, cli, endpoint)
+                terminal.close()
                 exercise(terminal, cli, endpoint)
                 terminal.close()
                 select_model(terminal, cli, endpoint)
+                terminal.close()
+                exercise_reasoning(terminal, cli, endpoint)
+                terminal.close()
+                exercise_mouse_selection(terminal, cli, endpoint)
             terminal.close()
             cancel_waiting_response(terminal, cli)
         except Exception:
@@ -422,7 +540,7 @@ def main():
             raise
         finally:
             terminal.close()
-    print("PASS TUI completion, input history, model picker and routing, skills, permissions, approvals, interruption, and resume")
+    print("PASS TUI clipboard, mouse selection, composer focus, tool status, completion, history, model routing, skills, permissions, interruption, reasoning, and JSONL resume")
 
 
 if __name__ == "__main__":

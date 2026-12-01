@@ -1,6 +1,5 @@
-mod gui;
 mod tui;
-#[cfg(any(feature = "tui-dev", all(target_os = "macos", feature = "gui-dev")))]
+#[cfg(feature = "tui-dev")]
 mod ui_dev;
 
 use std::{
@@ -21,12 +20,8 @@ use yoke::{
 };
 
 #[derive(Parser)]
-#[command(version, about, args_conflicts_with_subcommands = true)]
+#[command(version, about)]
 struct Cli {
-    /// Hot-reload TUI TSX from the Yoke checkout. Requires the tui-dev feature.
-    #[arg(long)]
-    dev: bool,
-
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -35,12 +30,6 @@ struct Cli {
 enum Command {
     /// Run one agent turn and print its reply.
     Exec(ExecArgs),
-    /// Open the macOS desktop app. Requires a build with the gui feature.
-    Gui {
-        /// Hot-reload desktop TSX from the Yoke checkout. Requires the gui-dev feature.
-        #[arg(long)]
-        dev: bool,
-    },
 }
 
 #[derive(Args)]
@@ -82,8 +71,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Some(Command::Exec(args)) => exec(args),
-        Some(Command::Gui { dev }) => gui::run(dev),
-        None => tui::run(cli.dev),
+        None => tui::run(),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -147,15 +135,28 @@ fn exec(args: ExecArgs) -> Result<()> {
     })?;
     let output = if args.json {
         let usage = outcome.usage.map(|usage| {
-            json!({
+            let mut output = json!({
                 "input_tokens": usage.input_tokens,
                 "output_tokens": usage.output_tokens,
                 "cached_input_tokens": usage.cached_input_tokens,
-            })
+            });
+            if let Some(tokens) = usage.reasoning_tokens {
+                output["reasoning_tokens"] = json!(tokens);
+            }
+            output
         });
-        json!({"reply": outcome.reply, "provider": provider, "model": model, "usage": usage})
-            .to_string()
+        let mut output =
+            json!({"reply": outcome.reply, "provider": provider, "model": model, "usage": usage});
+        if let Some(reasoning) = outcome.reasoning {
+            output["reasoning"] = json!(reasoning);
+        }
+        output.to_string()
     } else {
+        if args.verbose
+            && let Some(reasoning) = outcome.reasoning
+        {
+            eprintln!("yoke: 思考\n{reasoning}");
+        }
         outcome.reply
     };
 
@@ -177,5 +178,33 @@ fn print_progress(progress: AgentProgress) {
         AgentProgress::ToolCallCompleted {
             tool_name, success, ..
         } => eprintln!("yoke: tool {tool_name:?} finished (success={success})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_help_lists_available_commands_and_options() {
+        let help = Cli::try_parse_from(["yoke", "--help"])
+            .err()
+            .expect("--help should display the terminal usage");
+
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp, "{help}");
+        let help = help.to_string();
+        assert!(help.contains("exec"), "{help}");
+        assert!(!help.contains("gui"), "{help}");
+        assert!(!help.contains("--dev"), "{help}");
+    }
+
+    #[test]
+    fn exec_displays_its_help() {
+        let help = Cli::try_parse_from(["yoke", "exec", "--help"])
+            .err()
+            .expect("--help should display the exec usage");
+
+        assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp, "{help}");
+        assert!(help.to_string().contains("Usage: yoke exec"));
     }
 }

@@ -35,5 +35,5 @@ fn run() -> anyhow::Result<()> {
             env::set_current_dir(home).context("open the home directory")?;
         }
     }
-    gui::run(false)
+    gui::run()
 }

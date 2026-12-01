@@ -4,26 +4,26 @@ use anyhow::Result;
 use {nsh_platform_macos::AppSource, yoke::APP_ID};
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
-pub fn run(dev: bool) -> Result<()> {
-    use nsh_platform_macos::{Bundle, set_ui_sets};
+pub fn run() -> Result<()> {
+    use nsh_platform_macos::set_ui_sets;
 
     let sets = vec![nsh_base::registry(), yoke::registry()];
-    #[cfg(not(feature = "gui-dev"))]
-    anyhow::ensure!(
-        !dev,
-        "desktop hot reload requires a build with `--features gui-dev`"
-    );
     #[cfg(feature = "gui-dev")]
-    if dev {
+    {
         set_ui_sets(sets.clone());
         nsh_platform_macos::dev::init_logging();
-        return crate::ui_dev::run("ui/desktop/App.tsx", &sets, Some("desktop"), |url| {
+        crate::ui_dev::run("ui/desktop/App.tsx", &sets, Some("desktop"), |url| {
             run_window(AppSource::DevServer(url))
-        });
+        })
     }
-    set_ui_sets(sets);
-    let bundle = Bundle::source(include_str!(concat!(env!("OUT_DIR"), "/yoke-desktop.js")).into());
-    run_window(AppSource::Bundle(bundle))
+    #[cfg(not(feature = "gui-dev"))]
+    {
+        set_ui_sets(sets);
+        let bundle = nsh_platform_macos::Bundle::source(
+            include_str!(concat!(env!("OUT_DIR"), "/yoke-desktop.js")).into(),
+        );
+        run_window(AppSource::Bundle(bundle))
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "gui"))]
@@ -61,9 +61,6 @@ fn run_window(source: AppSource) -> Result<()> {
 }
 
 #[cfg(not(all(target_os = "macos", feature = "gui")))]
-pub fn run(dev: bool) -> Result<()> {
-    if dev {
-        anyhow::bail!("desktop hot reload requires macOS and a build with `--features gui-dev`");
-    }
+pub fn run() -> Result<()> {
     anyhow::bail!("the desktop app requires macOS and a build with `--features gui`");
 }

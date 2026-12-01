@@ -21,7 +21,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, Attachment, ReasoningEffort};
+use crate::agent::{Agent, Attachment, ReasoningEffort, ToolActivity, TurnUpdate};
 use crate::config::{
     ModelCatalog, ProviderSettings, config_revision, load_agent_config,
     load_draft_model_listing_config, load_model_catalog, load_provider_config,
@@ -55,6 +55,7 @@ struct Prompt {
     display: String,
     skill: Option<String>,
     attachments: Vec<String>,
+    updates: mpsc::UnboundedSender<TurnUpdate>,
 }
 
 #[derive(JsObject)]
@@ -94,6 +95,8 @@ pub struct ContextUsage {
 
 struct InferredReply {
     text: String,
+    reasoning: Option<String>,
+    tools: Vec<ToolActivity>,
     context: Option<ContextUsage>,
 }
 
@@ -101,6 +104,9 @@ struct InferredReply {
 pub struct TurnResult {
     #[prop(skip_none)]
     pub reply: Option<String>,
+    #[prop(skip_none)]
+    pub reasoning: Option<String>,
+    pub tools: Vec<ToolActivity>,
     #[prop(skip_none)]
     pub warning: Option<String>,
     #[prop(skip_none)]
@@ -422,6 +428,8 @@ impl Conversation {
         provider: Option<String>,
         reasoning: Option<String>,
         attachments: Option<Vec<String>>,
+        on_reasoning: Option<Callback<String>>,
+        on_tool: Option<Callback<ToolActivity>>,
     ) -> Result<TurnResult, String> {
         if prompt.trim().is_empty() {
             return Err("请输入消息。".into());
@@ -440,11 +448,13 @@ impl Conversation {
             reasoning,
             config_revision: config_revision(),
         };
+        let (updates, mut turn_events) = mpsc::unbounded_channel();
         let prompt = Prompt {
             display: display_prompt.unwrap_or_else(|| prompt.clone()),
             text: prompt,
             skill,
             attachments: attachments.unwrap_or_default(),
+            updates,
         };
         let (requests, approvals) = this.with(|conversation| {
             (
@@ -475,6 +485,20 @@ impl Conversation {
                 }
                 Some(prompt) = events.recv() => if !cancellation.is_cancelled() {
                     on_approval.post(prompt);
+                },
+                Some(update) = turn_events.recv() => if !cancellation.is_cancelled() {
+                    match update {
+                        TurnUpdate::Reasoning(text) => {
+                            if let Some(callback) = &on_reasoning {
+                                callback.post(text);
+                            }
+                        }
+                        TurnUpdate::Tool(tool) => {
+                            if let Some(callback) = &on_tool {
+                                callback.post(tool);
+                            }
+                        }
+                    }
                 },
             }
         }
@@ -531,6 +555,7 @@ impl Session {
         cwd: &Path,
         approvals: &Arc<ApprovalRelay>,
         cancellation: &CancellationToken,
+        updates: &mpsc::UnboundedSender<TurnUpdate>,
     ) -> Result<Option<InferredReply>> {
         if self
             .agent
@@ -575,10 +600,13 @@ impl Session {
             &self.history,
             attachments,
             cancellation.clone(),
+            updates,
         ))
         .await;
         Ok(outcome?.map(|outcome| InferredReply {
             text: outcome.reply,
+            reasoning: outcome.reasoning,
+            tools: outcome.tools,
             context: outcome.context_tokens.map(|used_tokens| ContextUsage {
                 used_tokens,
                 window_tokens: outcome.context_window,
@@ -612,9 +640,16 @@ impl Session {
                 .map(|file| file.name.as_str())
                 .collect::<Vec<_>>()
                 .join("、");
-            let reply =
-                Box::pin(self.infer(&expanded, files, settings, cwd, approvals, &cancellation))
-                    .await?;
+            let reply = Box::pin(self.infer(
+                &expanded,
+                files,
+                settings,
+                cwd,
+                approvals,
+                &cancellation,
+                &prompt.updates,
+            ))
+            .await?;
             if !filenames.is_empty() {
                 expanded.push_str("\n\n附件：");
                 expanded.push_str(&filenames);
@@ -639,6 +674,8 @@ impl Session {
 
         let InferredReply {
             text: reply,
+            reasoning,
+            tools,
             context,
         } = inferred;
         self.history.push(("user".into(), expanded));
@@ -646,6 +683,8 @@ impl Session {
         self.transcript.messages.push(Exchange {
             prompt: prompt.display,
             reply: reply.clone(),
+            reasoning: reasoning.clone(),
+            tools: tools.clone(),
             context,
             completed_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -660,6 +699,8 @@ impl Session {
         };
         Ok(TurnResult {
             reply: Some(reply),
+            reasoning,
+            tools,
             warning,
             session_id,
             context,

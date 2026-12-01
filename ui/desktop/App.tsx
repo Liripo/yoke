@@ -203,8 +203,7 @@ function errorMessage(error: unknown) {
 
 function Prompt(props: { text: string }) {
   return (
-    <View class="self-end max-w-[90%] gap-1 px-4 py-3" style={{ borderRadius: 12, backgroundColor: colors.surface }}>
-      <Text class="text-xs font-semibold text-muted-foreground">你</Text>
+    <View class="self-end max-w-[90%] px-4 py-3" style={{ borderRadius: 12, backgroundColor: colors.surface }} accessibilityLabel="用户消息">
       <Text class="text-sm leading-6 text-foreground">{props.text}</Text>
     </View>
   );
@@ -215,6 +214,10 @@ function ChatTurn(props: { message: Message }) {
     <View class="gap-6 pb-7">
       <Prompt text={props.message.prompt} />
       <View class="gap-2 min-w-0">
+        <If when={props.message.reasoning}>
+          {(reasoning) => <Thinking text={reasoning()} />}
+        </If>
+        <ToolCalls tools={props.message.tools} />
         <Text class="text-xs font-semibold text-primary">Yoke</Text>
         <TextView
           markdown={props.message.reply}
@@ -223,6 +226,30 @@ function ChatTurn(props: { message: Message }) {
         />
       </View>
     </View>
+  );
+}
+
+function Thinking(props: { text: string }) {
+  return (
+    <View class="gap-1">
+      <Text class="text-xs font-semibold text-muted-foreground">思考</Text>
+      <Text class="text-sm text-muted-foreground">{props.text}</Text>
+    </View>
+  );
+}
+
+type ToolActivity = Message["tools"][number];
+
+function ToolCalls(props: { tools: ToolActivity[] }) {
+  return (
+    <Each of={props.tools} key={(tool) => tool.index}>
+      {(tool) => (
+        <Text class={`text-sm ${tool().success === false ? "text-destructive" : "text-muted-foreground"}`}>
+          • {tool().success == null ? "调用中" : tool().success ? "已完成" : "失败"} · {tool().name}
+          {tool().target ? ` · ${tool().target}` : ""}
+        </Text>
+      )}
+    </Each>
   );
 }
 
@@ -241,6 +268,8 @@ function Chat() {
   const recentSessions = signal<RecentSession[]>([]);
   const activeId = signal<string | undefined>(undefined);
   const messages = signal<Message[]>([]);
+  const streamingReasoning = signal("");
+  const streamingTools = signal<ToolActivity[]>([]);
   const draft = signal(emptyDraft);
   const composerFocused = signal(false);
   const drafts = new Map<string, Map<string | undefined, Draft>>();
@@ -684,6 +713,8 @@ function Chat() {
       : prompt;
     batch(() => {
       activity.set({ kind: "sending", prompt: displayPrompt, approvals: [] });
+      streamingReasoning.set("");
+      streamingTools.set([]);
       draft.set(emptyDraft);
       notice.set(undefined);
     });
@@ -706,15 +737,31 @@ function Chat() {
         modelProvider,
         effort === "default" ? undefined : effort,
         pending.files.map((file) => file.path),
+        (text) => {
+          if (activity().kind === "sending") streamingReasoning.update((previous) => previous + text);
+        },
+        (tool) => {
+          if (activity().kind === "sending") {
+            streamingTools.update((previous) => {
+              const next = previous.slice();
+              next[tool.index] = tool;
+              return next;
+            });
+          }
+        },
       );
 
       batch(() => {
+        streamingReasoning.set("");
+        streamingTools.set([]);
         const { reply } = result;
         if (reply == null) {
           draft.set(pending);
           notice.set({ kind: "stopped" });
         } else {
-          messages.update((items) => [...items, { prompt: displayPrompt, reply, context: result.context }]);
+          messages.update((items) => [...items, {
+            prompt: displayPrompt, reply, reasoning: result.reasoning, tools: result.tools, context: result.context,
+          }]);
           if (result.sessionId) activeId.set(result.sessionId);
           warning.set(result.warning ?? "");
         }
@@ -726,6 +773,8 @@ function Chat() {
       }
     } catch (error: unknown) {
       batch(() => {
+        streamingReasoning.set("");
+        streamingTools.set([]);
         draft.set(pending);
         notice.set({ kind: "error", message: `无法发送消息。 ${errorMessage(error)}` });
         activity.set({ kind: "idle" });
@@ -1042,7 +1091,11 @@ function Chat() {
               {(turn) => (
                 <View class={`${conversationColumn} gap-4 pb-3`}>
                   <Prompt text={turn().prompt} />
-                  <If when={!approval()}>
+                  <If when={streamingReasoning()}>
+                    {(text) => <Thinking text={text()} />}
+                  </If>
+                  <ToolCalls tools={streamingTools()} />
+                  <If when={!approval() && (!streamingReasoning() || turn().kind === "stopping")}>
                     <Text class="text-sm text-muted-foreground">
                       {turn().kind === "stopping" ? "正在停止…" : "Yoke 正在处理…"}
                     </Text>
