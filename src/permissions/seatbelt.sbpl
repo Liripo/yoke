@@ -1,5 +1,5 @@
 (version 1)
-; System allowances follow Codex's seatbelt_read_only_platform_defaults.sbpl.
+; System allowances adapted from OpenAI Codex (Apache-2.0). See THIRD-PARTY-NOTICES.
 (deny default)
 (allow process-fork process-exec)
 (allow process-info* (target same-sandbox))
@@ -28,11 +28,11 @@
     (global-name "com.apple.secinitd")
     (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-write*
-    (subpath (param "PROJECT"))
+    (subpath (param "WRITABLE"))
     (subpath (param "SCRATCH"))
     (literal "/dev/null"))
 (deny file-write* (literal (param "PROJECT")))
 (deny file-write*
-    (regex #"/[.]([gG][iI][tT]|[aA][gG][eE][nN][tT][sS]|[cC][oO][dD][eE][xX]|[yY][oO][kK][eE])(/|$)"))
+    (regex #"/[.]([gG][iI][tT]|[aA][gG][eE][nN][tT][sS]|[cC][oO][dD][eE][xX]|[aA][wW][sS]|[yY][oO][kK][eE])(/|$)"))
 (deny file-read* (regex #"/[.][yY][oO][kK][eE](/|$)"))
 (deny file-link)

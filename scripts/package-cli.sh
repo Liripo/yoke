@@ -39,10 +39,17 @@ if [[ "$program" != yoke || ! "$version" =~ ^[0-9][0-9A-Za-z.+-]*$ ]]; then
 fi
 
 asset="yoke-cli-$version-$target.tar.gz"
+repo=$(cd "$(dirname "$0")/.." && pwd)
 stage=$(mktemp -d "${TMPDIR:-/tmp}/yoke-package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 install -m 755 "$binary" "$stage/yoke"
-COPYFILE_DISABLE=1 tar -czf "$stage/$asset" -C "$stage" yoke
+install -m 644 "$repo/LICENSE" "$repo/THIRD-PARTY-NOTICES" "$stage/"
+members=(yoke LICENSE THIRD-PARTY-NOTICES)
+if [[ "$target" == *-apple-darwin ]]; then
+  install -m 644 "$repo/ui/desktop/shadcn/LICENSE-APACHE" "$stage/LICENSE-APACHE"
+  members+=(LICENSE-APACHE)
+fi
+COPYFILE_DISABLE=1 tar -czf "$stage/$asset" -C "$stage" "${members[@]}"
 (cd "$stage" && "${checksum[@]}" "$asset" > "$asset.sha256")
 
 mkdir -p "$output_dir"

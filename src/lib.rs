@@ -5,6 +5,8 @@ pub mod permissions;
 mod conversation;
 mod skills;
 
+pub use conversation::take_terminal_exit_request;
+
 use nsh_core::prelude::*;
 
 pub const APP_ID: &str = "dev.yoke.agent";

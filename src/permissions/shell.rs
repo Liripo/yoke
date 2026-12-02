@@ -1,5 +1,4 @@
 use std::{
-    fs,
     io::{self, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -13,33 +12,112 @@ use rig_core::completion::{ToolDefinition, message::ToolName};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::ToolResult;
-use super::files::{hard_linked, is_metadata};
-use crate::conversation::approvals::ApprovalRelay;
+#[cfg(any(target_os = "linux", windows))]
+use super::files::PROTECTED_METADATA_NAMES;
+use super::{InteractivePermissions, ToolApproval, ToolResult, review::ReviewAction};
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ShellPolicy {
+    Workspace,
+    ReadOnly,
+    FullAccess,
+}
+
+impl ShellPolicy {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::ReadOnly => "read-only",
+            Self::FullAccess => "full-access",
+        }
+    }
+}
 
 pub(super) struct Shell {
     workspace: Arc<PathBuf>,
-    scoped: bool,
+    policy: ShellPolicy,
+    mode: Option<InteractivePermissions>,
 }
 
 impl Shell {
-    pub(super) fn new(workspace: Arc<PathBuf>, scoped: bool) -> Self {
-        Self { workspace, scoped }
+    pub(super) fn new(
+        workspace: Arc<PathBuf>,
+        policy: ShellPolicy,
+        mode: Option<InteractivePermissions>,
+    ) -> Self {
+        Self {
+            workspace,
+            policy,
+            mode,
+        }
+    }
+
+    fn allows_escalation(&self) -> bool {
+        self.policy != ShellPolicy::FullAccess
+            && self.mode != Some(InteractivePermissions::Workspace)
+    }
+
+    pub(super) fn approval_instructions(&self) -> Option<String> {
+        if !self.allows_escalation() {
+            return None;
+        }
+        let writable = if self.policy == ShellPolicy::ReadOnly {
+            "The shell sandbox allows writes only in its temporary directory."
+        } else {
+            "The shell sandbox allows writes in the working directory (except protected paths) and in its temporary directory."
+        };
+        Some(format!(
+            "The shell working directory is {:?}. {writable} Network access is restricted. \
+             When a command clearly needs access outside the sandbox, use `shell` with \
+             `sandbox_permissions: \"require_escalated\"` and a brief, user-facing approval question \
+             as `justification` on the first attempt. For example, use this for creating or deleting \
+             a file in the parent directory. Use default permissions for ordinary checks that the \
+             sandbox allows. If a necessary command fails because of the sandbox, request approval \
+             to retry it. Treat a missing file and other ordinary command failures as command results.",
+            self.workspace
+        ))
     }
 
     pub(super) fn definition(&self) -> ToolDefinition {
         let shell = if cfg!(windows) { "cmd.exe" } else { "sh" };
+        let access = match self.policy {
+            ShellPolicy::Workspace if !self.allows_escalation() => {
+                "Commands run in the workspace sandbox without network access. Use file_write for a single external text file that needs approval."
+            }
+            ShellPolicy::Workspace => {
+                "Commands run in the workspace sandbox without network access by default."
+            }
+            ShellPolicy::ReadOnly => {
+                "Commands run in a read-only workspace sandbox without network access by default."
+            }
+            ShellPolicy::FullAccess => "Commands run with the current process permissions.",
+        };
+        let mut properties = json!({
+            "command": {"type": "string"},
+            "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 1800}
+        });
+        if self.allows_escalation() {
+            properties["sandbox_permissions"] = json!({
+                "type": "string", "enum": ["use_default", "require_escalated"],
+                "description": "Defaults to use_default. Use require_escalated to request approval for running a command outside the sandbox."
+            });
+            properties["justification"] = json!({
+                "type": "string", "description": "A user-facing approval question explaining why the command needs additional access. Required for require_escalated."
+            });
+            if cfg!(unix) && self.mode != Some(InteractivePermissions::ApproveForMe) {
+                properties["prefix_rule"] = json!({
+                    "type": "array", "items": {"type": "string"}, "minItems": 1,
+                    "description": "For an escalated command, propose a narrow reusable prefix as command arguments, such as [\"git\", \"pull\"]. The user can approve this prefix for future invocations."
+                });
+            }
+        }
         ToolDefinition::new(
             ToolName::new("shell").expect("shell is a valid tool name"),
-            format!(
-                "Run a {shell} command in the current project. Scoped commands require user approval and run without network access."
-            ),
+            format!("Run a {shell} command in the current project. {access}"),
             json!({
                 "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 1800}
-                },
+                "properties": properties,
                 "required": ["command"],
                 "additionalProperties": false
             }),
@@ -49,7 +127,7 @@ impl Shell {
     pub(super) async fn call(
         &self,
         args: Value,
-        approval: Option<(&str, &ApprovalRelay)>,
+        approval: Option<&ToolApproval<'_>>,
         cancellation: &CancellationToken,
     ) -> ToolResult {
         let Some(command) = args.get("command").and_then(Value::as_str) else {
@@ -65,23 +143,98 @@ impl Shell {
             },
             None => 120,
         };
-        if self.scoped {
-            let Some((id, approval)) = approval else {
+        let escalation = match args.get("sandbox_permissions") {
+            None => None,
+            Some(value) if value.as_str() == Some("use_default") => None,
+            Some(value) if value.as_str() == Some("require_escalated") => {
+                if !self.allows_escalation() {
+                    return ToolResult::error(
+                        "Shell escalation is unavailable under the active permissions.",
+                    );
+                }
+                let Some(reason) = args
+                    .get("justification")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|reason| !reason.is_empty() && reason.len() <= 1024)
+                else {
+                    return ToolResult::error(
+                        "Provide a justification of 1–1024 bytes for shell escalation.",
+                    );
+                };
+                Some(reason)
+            }
+            Some(_) => return ToolResult::error("Invalid sandbox_permissions for shell."),
+        };
+        #[cfg(unix)]
+        let dangerous = super::shell_safety::force_removes(command);
+        #[cfg(not(unix))]
+        let dangerous = false;
+
+        if dangerous && self.policy == ShellPolicy::FullAccess {
+            return ToolResult::error(
+                "rm -f style commands are not permitted. Use a safer approach.",
+            );
+        }
+        let policy = if escalation.is_some() {
+            ShellPolicy::FullAccess
+        } else {
+            self.policy
+        };
+        if escalation.is_some() || dangerous || self.mode == Some(InteractivePermissions::Untrusted)
+        {
+            let Some(approval) = approval else {
                 return ToolResult::error("Shell command refused: approval unavailable.");
             };
-            let summary = format!("{command:?}\n工作区：{}", self.workspace.display());
-            if !approval.approve(id, "shell", summary).await || cancellation.is_cancelled() {
-                return ToolResult::error("Shell command refused.");
+            let cwd = self.workspace.display();
+            #[cfg(unix)]
+            let command_approval = if dangerous || approval.reviewer.is_some() {
+                None
+            } else {
+                reusable_approval(command, policy, args.get("prefix_rule"))
+            };
+            #[cfg(not(unix))]
+            let command_approval = None;
+            let (action, summary) = if let Some(justification) = escalation {
+                (
+                    ReviewAction::EscalatedShell {
+                        command,
+                        justification,
+                    },
+                    format!(
+                        "在沙箱外运行，使用 Yoke 进程的文件与网络权限\n{command:?}\n原因：{justification:?}\n工作区：{cwd}"
+                    ),
+                )
+            } else {
+                (
+                    ReviewAction::SandboxedShell {
+                        command,
+                        read_only: policy == ShellPolicy::ReadOnly,
+                    },
+                    format!("确认在当前沙箱内运行命令\n{command:?}\n工作区：{cwd}"),
+                )
+            };
+            if let Err(error) = approval
+                .authorize(
+                    "shell",
+                    &self.workspace,
+                    action,
+                    command_approval,
+                    summary,
+                    cancellation,
+                )
+                .await
+            {
+                return error;
             }
         }
         let workspace = self.workspace.clone();
-        let scoped = self.scoped;
         let command = command.to_owned();
         let token = cancellation.clone();
         match tokio::task::spawn_blocking(move || {
             run(
                 &workspace,
-                scoped,
+                policy,
                 &command,
                 Duration::from_secs(seconds),
                 &token,
@@ -90,27 +243,90 @@ impl Shell {
         .await
         {
             Ok(Ok((output, true))) => ToolResult::success(output),
-            Ok(Ok((output, false))) => ToolResult::error(output),
+            Ok(Ok((mut output, false))) => {
+                if policy != ShellPolicy::FullAccess
+                    && self.allows_escalation()
+                    && likely_sandbox_denial(&output)
+                {
+                    output.push_str("\nThe workspace sandbox may have denied this command. If it needs access outside the sandbox, request require_escalated with a justification for separate approval.");
+                }
+                ToolResult::error(output)
+            }
             Ok(Err(error)) => ToolResult::error(format!("{error:#}")),
             Err(_) => ToolResult::error("Shell worker stopped unexpectedly."),
         }
     }
 }
 
+fn likely_sandbox_denial(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    [
+        "operation not permitted",
+        "permission denied",
+        "read-only file system",
+        "access is denied",
+    ]
+    .iter()
+    .any(|message| lower.contains(message))
+}
+
+#[cfg(unix)]
+fn reusable_approval(
+    command: &str,
+    scope: ShellPolicy,
+    requested: Option<&Value>,
+) -> Option<super::CommandApproval> {
+    use super::{
+        CommandApproval, CommandRule,
+        shell_safety::{ReusableScript, allows_prefix, reusable_script},
+    };
+
+    let commands = match reusable_script(command)? {
+        ReusableScript::Commands(commands) => commands,
+        ReusableScript::Exact => {
+            return Some(CommandApproval::Exact(CommandRule {
+                scope,
+                prefix: vec!["/bin/sh".into(), "-c".into(), command.to_owned()],
+            }));
+        }
+    };
+    let candidates = match requested {
+        Some(request) => request
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|prefix| allows_prefix(prefix))
+            .into_iter()
+            .collect(),
+        None => commands.clone(),
+    };
+    Some(CommandApproval::Prefix {
+        commands,
+        candidates,
+        scope,
+    })
+}
+
 fn run(
     workspace: &Path,
-    scoped: bool,
+    policy: ShellPolicy,
     line: &str,
     timeout: Duration,
     cancellation: &CancellationToken,
 ) -> Result<(String, bool)> {
     let started = Instant::now();
-    let protected = if scoped {
-        inspect_workspace(workspace, started + timeout, cancellation)?
-    } else {
-        Vec::new()
-    };
+    let scoped = policy != ShellPolicy::FullAccess;
     ensure!(!cancellation.is_cancelled(), "Shell command cancelled.");
+    if scoped && let Some(home) = std::env::home_dir().and_then(|home| home.canonicalize().ok()) {
+        ensure!(
+            !home.starts_with(workspace),
+            "Select a project directory inside or outside your home directory before running shell commands."
+        );
+    }
     let scratch = scoped
         .then(|| {
             if cfg!(windows) {
@@ -131,62 +347,39 @@ fn run(
             .env("TMPDIR", &scratch)
             .env("TMP", &scratch)
             .env("TEMP", &scratch);
-        let child = spawn_scoped(workspace, &scratch, &protected, command)
+        let child = spawn_scoped(workspace, &scratch, policy, command)
             .context("Could not start the workspace sandbox")?;
         return capture(child, started + timeout, cancellation);
     }
     capture(spawn_owned(command)?, started + timeout, cancellation)
 }
 
-fn inspect_workspace(
-    workspace: &Path,
-    deadline: Instant,
-    cancellation: &CancellationToken,
-) -> Result<Vec<PathBuf>> {
-    if let Some(home) = std::env::home_dir().and_then(|home| home.canonicalize().ok()) {
-        ensure!(
-            !home.starts_with(workspace),
-            "Select a project directory inside or outside your home directory before running shell commands."
-        );
-    }
-
-    let mut pending = vec![workspace.to_owned()];
+#[cfg(any(target_os = "linux", windows))]
+fn protected_workspace_paths(workspace: &Path) -> io::Result<Vec<(PathBuf, std::fs::FileType)>> {
     let mut protected = Vec::new();
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
-            ensure!(!cancellation.is_cancelled(), "Shell command cancelled.");
-            ensure!(
-                Instant::now() < deadline,
-                "Shell workspace check timed out."
-            );
-            let entry = entry?;
-            let entry_type = entry.file_type()?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                ensure!(
-                    entry.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
-                    "Shell command refused because the workspace contains a reparse point."
-                );
-            }
-            if (entry_type.is_file() || entry_type.is_dir()) && is_metadata(&entry.file_name()) {
-                protected.push(entry.path());
-                continue;
-            }
-            if entry_type.is_dir() {
-                pending.push(entry.path());
-            } else if entry_type.is_file() {
-                ensure!(
-                    !hard_linked(&entry.path(), &entry.metadata()?)?,
-                    "Shell command refused because the workspace contains a hard-linked file."
-                );
-            } else if !entry_type.is_symlink() {
-                anyhow::bail!(
-                    "Shell command refused because the workspace contains a special file."
-                );
-            }
+    for name in PROTECTED_METADATA_NAMES {
+        let path = workspace.join(name);
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let file_type = metadata.file_type();
+        #[cfg(windows)]
+        let reparse_point = {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        };
+        #[cfg(not(windows))]
+        let reparse_point = false;
+        if reparse_point || !(file_type.is_file() || file_type.is_dir()) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("Could not protect workspace metadata path {path:?}."),
+            ));
         }
+        protected.push((path, file_type));
     }
     Ok(protected)
 }
@@ -224,7 +417,7 @@ fn shell_command(line: &str) -> Result<Command> {
 fn spawn_scoped(
     workspace: &Path,
     scratch: &Path,
-    _: &[PathBuf],
+    policy: ShellPolicy,
     command: Command,
 ) -> io::Result<Child> {
     let mut seatbelt = Command::new("/usr/bin/sandbox-exec");
@@ -232,6 +425,12 @@ fn spawn_scoped(
     project.push(workspace.as_os_str());
     let mut temp = std::ffi::OsString::from("SCRATCH=");
     temp.push(scratch.as_os_str());
+    let mut writable = std::ffi::OsString::from("WRITABLE=");
+    writable.push(if policy == ShellPolicy::ReadOnly {
+        scratch
+    } else {
+        workspace
+    });
     seatbelt.env_clear().envs(
         command
             .get_envs()
@@ -243,6 +442,8 @@ fn spawn_scoped(
         .arg(project)
         .arg("-D")
         .arg(temp)
+        .arg("-D")
+        .arg(writable)
         .arg("-p")
         .arg(include_str!("seatbelt.sbpl"))
         .arg(command.get_program())
@@ -254,7 +455,7 @@ fn spawn_scoped(
 fn spawn_scoped(
     workspace: &Path,
     scratch: &Path,
-    protected: &[PathBuf],
+    policy: ShellPolicy,
     command: Command,
 ) -> io::Result<Child> {
     let program = ["/usr/bin/bwrap", "/bin/bwrap"]
@@ -301,14 +502,29 @@ fn spawn_scoped(
             bwrap.args(["--ro-bind", path, path]);
         }
     }
-    for path in [workspace, scratch] {
-        bwrap.arg("--bind").arg(path).arg(path);
-    }
-    for path in protected {
-        if path.is_dir() {
-            bwrap.arg("--tmpfs").arg(path).arg("--remount-ro").arg(path);
+    let workspace_mount = if policy == ShellPolicy::ReadOnly {
+        "--ro-bind"
+    } else {
+        "--bind"
+    };
+    bwrap
+        .arg(workspace_mount)
+        .arg(workspace)
+        .arg(workspace)
+        .arg("--bind")
+        .arg(scratch)
+        .arg(scratch);
+    for (path, file_type) in protected_workspace_paths(workspace)? {
+        if !path.ends_with(".yoke") {
+            bwrap.arg("--ro-bind").arg(&path).arg(&path);
+        } else if file_type.is_dir() {
+            bwrap
+                .arg("--tmpfs")
+                .arg(&path)
+                .arg("--remount-ro")
+                .arg(&path);
         } else {
-            bwrap.args(["--ro-bind", "/dev/null"]).arg(path);
+            bwrap.args(["--ro-bind", "/dev/null"]).arg(&path);
         }
     }
     bwrap
@@ -323,8 +539,8 @@ fn spawn_scoped(
 #[cfg(windows)]
 fn spawn_scoped(
     workspace: &Path,
-    _: &Path,
-    protected: &[PathBuf],
+    scratch: &Path,
+    policy: ShellPolicy,
     command: Command,
 ) -> io::Result<Child> {
     use std::os::windows::process::CommandExt;
@@ -341,11 +557,17 @@ fn spawn_scoped(
         })
     }
 
+    let (read, write) = if policy == ShellPolicy::ReadOnly {
+        (vec![plain_path(workspace)?], vec![plain_path(scratch)?])
+    } else {
+        (Vec::new(), vec![plain_path(workspace)?])
+    };
     let policy = Policy {
-        write: vec![plain_path(workspace)?],
-        deny: protected
+        read,
+        write,
+        deny: protected_workspace_paths(workspace)?
             .iter()
-            .map(|path| plain_path(path))
+            .map(|(path, _)| plain_path(path))
             .collect::<io::Result<_>>()?,
         ..Policy::default()
     };
@@ -373,7 +595,7 @@ fn spawn_scoped(
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn spawn_scoped(_: &Path, _: &Path, _: &[PathBuf], _: Command) -> io::Result<Child> {
+fn spawn_scoped(_: &Path, _: &Path, _: ShellPolicy, _: Command) -> io::Result<Child> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "This platform has no workspace sandbox.",

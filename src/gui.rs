@@ -1,14 +1,9 @@
 use anyhow::Result;
 
-#[cfg(all(target_os = "macos", feature = "gui"))]
-use nsh_platform_macos as desktop;
-#[cfg(all(windows, feature = "gui"))]
-use nsh_platform_windows as desktop;
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
+use {nsh_platform_gpui as desktop, nsh_platform_gpui::AppSource, yoke::APP_ID};
 
-#[cfg(all(any(target_os = "macos", windows), feature = "gui"))]
-use {desktop::AppSource, yoke::APP_ID};
-
-#[cfg(all(any(target_os = "macos", windows), feature = "gui"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn run() -> Result<()> {
     use desktop::set_ui_sets;
 
@@ -31,14 +26,12 @@ pub fn run() -> Result<()> {
     }
 }
 
-#[cfg(all(target_os = "macos", feature = "gui"))]
+#[cfg(target_os = "macos")]
 fn set_app_icon() -> Result<()> {
     use anyhow::Context;
-    use nsh_platform_macos::{
-        objc2::{AnyThread, MainThreadMarker},
-        objc2_app_kit::{NSApplication, NSImage},
-        objc2_foundation::NSData,
-    };
+    use objc2::{AnyThread, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
 
     let main = MainThreadMarker::new().context("open the desktop window on the main thread")?;
     let data = NSData::with_bytes(include_bytes!("../assets/yoke-brand-mark.png"));
@@ -48,31 +41,55 @@ fn set_app_icon() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(any(target_os = "macos", windows), feature = "gui"))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 fn run_window(source: AppSource) -> Result<()> {
-    use desktop::{AppOptions, Appearance, run_app};
+    use anyhow::Context;
+    use desktop::{AppOptions, Appearance, open_app_window};
+    use std::{cell::RefCell, rc::Rc};
 
+    let startup_error = Rc::new(RefCell::new(None));
+    let error = Rc::clone(&startup_error);
+    let options = AppOptions {
+        app_id: APP_ID.into(),
+        title: "Yoke".into(),
+        size: (1120, 760),
+        appearance: Appearance::Light,
+        ..Default::default()
+    };
+    let application = gpui_kit::application();
     #[cfg(target_os = "macos")]
-    set_app_icon()?;
-
-    let result = run_app(
-        source,
-        AppOptions {
-            app_id: APP_ID.into(),
-            title: "Yoke".into(),
-            size: (1120, 760),
-            appearance: Appearance::Light,
-            ..Default::default()
-        },
-    );
-    anyhow::ensure!(
-        result == std::process::ExitCode::SUCCESS,
-        "desktop window failed"
-    );
-    Ok(())
+    {
+        let host = options.host.clone();
+        application.on_reopen(move |_| {
+            let _ = host.send("reopen", serde_json::Value::Null);
+        });
+    }
+    application.run(move |app| {
+        gpui_kit::init(app);
+        app.on_window_closed(|app, _| {
+            if app.windows().is_empty() {
+                app.quit();
+            }
+        })
+        .detach();
+        let result = (|| {
+            #[cfg(target_os = "macos")]
+            set_app_icon()?;
+            open_app_window(source, options, app).context("open the Yoke desktop window")?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => app.activate(true),
+            Err(err) => {
+                *error.borrow_mut() = Some(err);
+                app.quit();
+            }
+        }
+    });
+    startup_error.take().map_or(Ok(()), Err)
 }
 
-#[cfg(not(all(any(target_os = "macos", windows), feature = "gui")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub fn run() -> Result<()> {
-    anyhow::bail!("the desktop app requires macOS or Windows and a build with `--features gui`");
+    anyhow::bail!("the desktop app requires macOS, Windows or Linux");
 }

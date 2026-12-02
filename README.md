@@ -60,3 +60,7 @@ yoke exec '解释项目结构'    # 单轮执行
 
 - [使用指南](docs/usage.md) · 模型配置、终端命令和桌面操作
 - [开发命令](DEVELOPING.md) · 从源码启动、热更新和测试
+
+## 许可证
+
+Yoke 自有代码采用 MIT 许可证。第三方代码保留各自的许可证和署名。 [MIT 许可证](LICENSE) · [第三方声明](THIRD-PARTY-NOTICES)

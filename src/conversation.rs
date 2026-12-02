@@ -2,14 +2,16 @@ pub(crate) mod approvals;
 mod attachments;
 mod file_picker;
 mod model_cache;
+mod prompt_history;
 mod sessions;
+mod usage;
 
 use std::{
     env,
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,21 +23,29 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, Attachment, ReasoningEffort, ToolActivity, TurnUpdate};
+use crate::agent::{Agent, Attachment, ReasoningEffort, ToolActivity, TurnObserver, TurnUpdate};
 use crate::config::{
-    ModelCatalog, ProviderSettings, config_revision, load_agent_config,
-    load_draft_model_listing_config, load_model_catalog, load_provider_config,
-    load_provider_settings, load_top_level_config, save_default_model, save_provider,
+    ModelCatalog, ProviderSettings, TerminalProject, config_path, config_revision,
+    load_agent_config, load_draft_model_listing_config, load_model_catalog, load_provider_config,
+    load_provider_settings, load_top_level_config, save_default_model, save_project_trust,
+    save_provider, terminal_project,
 };
 use crate::permissions::InteractivePermissions;
 use crate::skills::{self, SkillSummary};
 
-use approvals::{ActivityGuard, ApprovalPrompt, ApprovalRelay};
+use approvals::{ActivityGuard, ApprovalDecision, ApprovalPrompt, ApprovalRelay};
 use model_cache::ModelDiscovery;
 use sessions::{
     Exchange, OpenedSession, ProjectCatalog, RecentSession, SessionStore, SessionSummary,
     Transcript,
 };
+use usage::{TurnUsage, UsageDay};
+
+static TERMINAL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_terminal_exit_request() -> bool {
+    TERMINAL_EXIT_REQUESTED.swap(false, Ordering::Relaxed)
+}
 
 fn launch_directory() -> std::io::Result<PathBuf> {
     env::current_dir().and_then(|cwd| cwd.canonicalize())
@@ -63,6 +73,13 @@ pub struct Project {
     pub path: String,
     pub name: String,
     pub display_path: String,
+}
+
+#[derive(JsObject)]
+pub struct TerminalPermissions {
+    pub mode: String,
+    #[prop(skip_none)]
+    pub review_folder: Option<String>,
 }
 
 impl Project {
@@ -96,8 +113,10 @@ pub struct ContextUsage {
 struct InferredReply {
     text: String,
     reasoning: Option<String>,
+    reported_effort: Option<String>,
     tools: Vec<ToolActivity>,
     context: Option<ContextUsage>,
+    usage: Option<TurnUsage>,
 }
 
 #[derive(Default, JsObject)]
@@ -106,6 +125,8 @@ pub struct TurnResult {
     pub reply: Option<String>,
     #[prop(skip_none)]
     pub reasoning: Option<String>,
+    #[prop(skip_none)]
+    pub reported_effort: Option<String>,
     pub tools: Vec<ToolActivity>,
     #[prop(skip_none)]
     pub warning: Option<String>,
@@ -113,6 +134,8 @@ pub struct TurnResult {
     pub session_id: Option<String>,
     #[prop(skip_none)]
     pub context: Option<ContextUsage>,
+    #[prop(skip_none)]
+    pub usage: Option<TurnUsage>,
 }
 
 enum Request {
@@ -184,6 +207,41 @@ impl Conversation {
 
     pub fn project(&self) -> Project {
         Project::for_directory(&self.directory)
+    }
+
+    pub fn request_terminal_exit() {
+        TERMINAL_EXIT_REQUESTED.store(true, Ordering::Relaxed);
+    }
+
+    pub fn terminal_permissions(&self) -> Result<TerminalPermissions, String> {
+        let project = terminal_project(&self.directory).map_err(|error| error.to_string())?;
+        let (mode, review_folder) = match project {
+            TerminalProject::Standalone => (InteractivePermissions::Workspace, None),
+            TerminalProject::TrustRequired(path) => (InteractivePermissions::ReadOnly, Some(path)),
+            TerminalProject::Trusted(_) => (InteractivePermissions::Ask, None),
+            TerminalProject::Untrusted(path) => (InteractivePermissions::Untrusted, Some(path)),
+        };
+        Ok(TerminalPermissions {
+            mode: mode
+                .to_possible_value()
+                .expect("permission has a name")
+                .get_name()
+                .to_owned(),
+            review_folder: review_folder.map(|path| path.to_string_lossy().into_owned()),
+        })
+    }
+
+    pub fn trust_terminal_project(&self, directory: String) -> Result<(), String> {
+        let trust = || -> Result<()> {
+            match terminal_project(&self.directory)? {
+                TerminalProject::TrustRequired(path) if path.to_str() == Some(&directory) => {
+                    save_project_trust(&path)
+                }
+                TerminalProject::Trusted(path) if path.to_str() == Some(&directory) => Ok(()),
+                _ => anyhow::bail!("目录或信任设置已变化，请重新打开 Yoke。"),
+            }
+        };
+        trust().map_err(|error| format!("保存目录信任失败。{error:#}"))
     }
 
     pub async fn list_projects(this: Instance<Self>) -> Result<ProjectCatalog, String> {
@@ -266,6 +324,30 @@ impl Conversation {
 
     pub async fn open_project_folder(directory: String) -> Result<(), String> {
         file_picker::open_folder(directory).await
+    }
+
+    pub async fn open_config_file() -> Result<(), String> {
+        let path = config_path().ok_or("找不到用户主目录。")?;
+        if !path.is_file() {
+            return Err("还没有配置文件。保存模型设置后即可打开。".into());
+        }
+        nsh_core::element::open_path(path).await
+    }
+
+    pub async fn usage_by_day(
+        this: Instance<Self>,
+        boundaries: Vec<u64>,
+    ) -> Result<Vec<UsageDay>, String> {
+        let task = this.with(|conversation| {
+            let directory = conversation.directory.clone();
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn_blocking(move || {
+                SessionStore::for_workspace(&directory)?.usage_by_day(&boundaries)
+            })
+        });
+        task.await
+            .map_err(|err| format!("无法读取用量统计。{err}"))?
+            .map_err(|err| format!("无法读取用量统计。{err:#}"))
     }
 
     pub async fn select_attachment_files(
@@ -365,14 +447,28 @@ impl Conversation {
             .unwrap_or_default()
     }
 
+    pub fn prompt_history() -> Result<Vec<String>, String> {
+        prompt_history::load().map_err(|error| format!("无法读取输入历史。{error:#}"))
+    }
+
+    pub fn remember_prompt(prompt: String) -> Result<Vec<String>, String> {
+        prompt_history::remember(prompt).map_err(|error| format!("无法保存输入历史。{error:#}"))
+    }
+
     pub fn list_skills() -> Result<Vec<SkillSummary>, String> {
         env::current_dir()
             .map(|cwd| skills::list(&cwd))
             .map_err(|err| format!("{err:#}"))
     }
 
-    pub fn resolve_approval(&self, id: String, approved: bool) -> bool {
-        self.approvals.resolve(&id, approved)
+    pub fn resolve_approval(&self, id: String, approved: bool, for_prefix: Option<bool>) -> bool {
+        let decision = match (approved, for_prefix.unwrap_or(false)) {
+            (true, false) => ApprovalDecision::ApproveOnce,
+            (true, true) => ApprovalDecision::ApprovePrefix,
+            (false, false) => ApprovalDecision::Deny,
+            (false, true) => return false,
+        };
+        self.approvals.resolve(&id, decision)
     }
 
     pub fn interrupt(&self) -> bool {
@@ -533,12 +629,11 @@ impl Session {
         let history = transcript
             .messages
             .iter()
-            .flat_map(|exchange| {
-                [
-                    ("user".into(), exchange.prompt.clone()),
-                    ("assistant".into(), exchange.reply.clone()),
-                ]
+            .filter_map(|exchange| {
+                let reply = exchange.reply.as_ref()?;
+                Some((exchange.prompt.clone(), reply.clone()))
             })
+            .flat_map(|(prompt, reply)| [("user".into(), prompt), ("assistant".into(), reply)])
             .collect();
         Self {
             agent: None,
@@ -550,12 +645,13 @@ impl Session {
     async fn infer(
         &mut self,
         prompt: &str,
+        user_request: &str,
         attachments: Vec<Attachment>,
         settings: Settings,
         cwd: &Path,
         approvals: &Arc<ApprovalRelay>,
         cancellation: &CancellationToken,
-        updates: &mpsc::UnboundedSender<TurnUpdate>,
+        updates: &mut TurnObserver<'_>,
     ) -> Result<Option<InferredReply>> {
         if self
             .agent
@@ -597,6 +693,7 @@ impl Session {
         approvals.set_agent(&active.id);
         let outcome = Box::pin(active.agent.conversation_turn(
             prompt,
+            user_request,
             &self.history,
             attachments,
             cancellation.clone(),
@@ -606,7 +703,9 @@ impl Session {
         Ok(outcome?.map(|outcome| InferredReply {
             text: outcome.reply,
             reasoning: outcome.reasoning,
+            reported_effort: outcome.reported_effort,
             tools: outcome.tools,
+            usage: outcome.usage.map(TurnUsage::from),
             context: outcome.context_tokens.map(|used_tokens| ContextUsage {
                 used_tokens,
                 window_tokens: outcome.context_window,
@@ -622,10 +721,12 @@ impl Session {
         approvals: &Arc<ApprovalRelay>,
         cancellation: CancellationToken,
     ) -> Result<TurnResult> {
+        let mut partial_reasoning = String::new();
+        let mut partial_tools = Vec::<ToolActivity>::new();
         let outcome = async {
-            let expanded = match prompt.skill {
-                Some(name) => skills::prompt_for(cwd, &name, &prompt.text),
-                None => Ok(prompt.text),
+            let expanded = match &prompt.skill {
+                Some(name) => skills::prompt_for(cwd, name, &prompt.text),
+                None => Ok(prompt.text.clone()),
             };
             if cancellation.is_cancelled() {
                 return Ok(None);
@@ -640,14 +741,28 @@ impl Session {
                 .map(|file| file.name.as_str())
                 .collect::<Vec<_>>()
                 .join("、");
+            let mut observe = |update| {
+                match &update {
+                    TurnUpdate::Reasoning(text) => partial_reasoning.push_str(text),
+                    TurnUpdate::Tool(tool) => {
+                        if let Some(current) = partial_tools.get_mut(tool.index as usize) {
+                            *current = tool.clone();
+                        } else {
+                            partial_tools.push(tool.clone());
+                        }
+                    }
+                }
+                let _ = prompt.updates.send(update);
+            };
             let reply = Box::pin(self.infer(
                 &expanded,
+                &prompt.text,
                 files,
                 settings,
                 cwd,
                 approvals,
                 &cancellation,
-                &prompt.updates,
+                &mut observe,
             ))
             .await?;
             if !filenames.is_empty() {
@@ -659,52 +774,80 @@ impl Session {
         .await;
         approvals.finish_turn();
         let (expanded, inferred) = match outcome {
-            Ok(Some(exchange)) => exchange,
-            Ok(None) => {
+            Ok(Some(exchange)) if !cancellation.is_cancelled() => exchange,
+            Err(error) if !cancellation.is_cancelled() => return Err(error),
+            _ => {
                 self.agent = None;
-                return Ok(TurnResult::default());
-            }
-            Err(error) => {
-                if cancellation.is_cancelled() {
-                    self.agent = None;
-                }
-                return Err(error);
+                let reasoning = (!partial_reasoning.is_empty()).then_some(partial_reasoning);
+                let (session_id, warning) = self.record_exchange(
+                    cwd,
+                    Exchange {
+                        prompt: prompt.display,
+                        reply: None,
+                        reasoning: reasoning.clone(),
+                        tools: partial_tools.clone(),
+                        context: None,
+                        usage: None,
+                        completed_at_ms: None,
+                    },
+                );
+                return Ok(TurnResult {
+                    reasoning,
+                    tools: partial_tools,
+                    session_id,
+                    warning,
+                    ..TurnResult::default()
+                });
             }
         };
 
         let InferredReply {
             text: reply,
             reasoning,
+            reported_effort,
             tools,
             context,
+            usage,
         } = inferred;
         self.history.push(("user".into(), expanded));
         self.history.push(("assistant".into(), reply.clone()));
-        self.transcript.messages.push(Exchange {
-            prompt: prompt.display,
-            reply: reply.clone(),
-            reasoning: reasoning.clone(),
-            tools: tools.clone(),
-            context,
-            completed_at_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .ok()
-                .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
-        });
-        let saved =
-            SessionStore::for_workspace(cwd).and_then(|store| store.save(&mut self.transcript));
-        let (session_id, warning) = match saved {
-            Ok(id) => (Some(id), None),
-            Err(error) => (None, Some(format!("无法保存会话。{error:#}"))),
-        };
+        let (session_id, warning) = self.record_exchange(
+            cwd,
+            Exchange {
+                prompt: prompt.display,
+                reply: Some(reply.clone()),
+                reasoning: reasoning.clone(),
+                tools: tools.clone(),
+                context,
+                usage,
+                completed_at_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()
+                    .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
+            },
+        );
         Ok(TurnResult {
             reply: Some(reply),
             reasoning,
+            reported_effort,
             tools,
             warning,
             session_id,
             context,
+            usage,
         })
+    }
+
+    fn record_exchange(
+        &mut self,
+        cwd: &Path,
+        exchange: Exchange,
+    ) -> (Option<String>, Option<String>) {
+        self.transcript.messages.push(exchange);
+        match SessionStore::for_workspace(cwd).and_then(|store| store.save(&mut self.transcript)) {
+            Ok(id) => (Some(id), None),
+            Err(error) => (None, Some(format!("无法保存会话。{error:#}"))),
+        }
     }
 }
 

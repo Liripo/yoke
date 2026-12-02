@@ -3,7 +3,10 @@ use std::{
     env,
     io::{self, IsTerminal, Write},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -99,7 +102,7 @@ pub fn run() -> Result<()> {
             surface
                 .connect_dev_server(url)
                 .context("connect the terminal development server")?;
-            run_terminal(surface, &clipboard)
+            run_terminal(surface, &clipboard, monochrome)
         })
     }
     #[cfg(not(feature = "tui-dev"))]
@@ -107,7 +110,7 @@ pub fn run() -> Result<()> {
         surface.load(Bundle::source(
             include_str!(concat!(env!("OUT_DIR"), "/yoke-ui.js")).into(),
         ))?;
-        run_terminal(surface, &clipboard)
+        run_terminal(surface, &clipboard, monochrome)
     }
 }
 
@@ -117,6 +120,7 @@ struct TerminalClipboard {
     memory: MemoryClipboard,
     remote: bool,
     pending: Mutex<Option<String>>,
+    copied: AtomicBool,
 }
 
 impl TerminalClipboard {
@@ -179,7 +183,11 @@ impl ClipboardBackend for TerminalClipboard {
                 .filter(|text| !text.is_empty() && text.len() <= 64 * 1024)
                 .cloned();
         }
+        let copied = text.as_ref().is_some_and(|text| !text.is_empty());
         self.memory.set_text(text);
+        if copied {
+            self.copied.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -222,8 +230,13 @@ impl NativeComponent for ComposerBackground {
     }
 }
 
-fn run_terminal(mut surface: AppView, clipboard: &TerminalClipboard) -> Result<()> {
+fn run_terminal(
+    mut surface: AppView,
+    clipboard: &TerminalClipboard,
+    monochrome: bool,
+) -> Result<()> {
     const POLL_INTERVAL: Duration = Duration::from_millis(16);
+    const COPY_FLASH_DURATION: Duration = Duration::from_millis(250);
     let app_error = Rc::new(RefCell::new(None));
     if !cfg!(feature = "tui-dev") {
         let reported = Rc::clone(&app_error);
@@ -235,20 +248,46 @@ fn run_terminal(mut surface: AppView, clipboard: &TerminalClipboard) -> Result<(
     let result = (|| {
         execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;
         let mut redraw = true;
+        let mut copy_flash_until = None;
         let mut cursor_style = CursorStyle::Default;
         loop {
+            if clipboard.copied.swap(false, Ordering::Relaxed) {
+                copy_flash_until = Some(Instant::now() + COPY_FLASH_DURATION);
+                redraw = true;
+            } else if copy_flash_until.is_some_and(|until| until <= Instant::now()) {
+                copy_flash_until = None;
+                redraw = true;
+            }
             if redraw
                 || surface
                     .next_frame_deadline()
                     .is_some_and(|due| due <= Instant::now())
             {
-                surface.draw_terminal(&mut terminal)?;
+                if copy_flash_until.is_some() {
+                    terminal.draw(|frame| {
+                        surface.render(frame, frame.area());
+                        for cell in &mut frame.buffer_mut().content {
+                            // NSH uses reverse plus underline for focus in monochrome.
+                            let focus = monochrome && cell.modifier.contains(Modifier::UNDERLINED);
+                            if cell.modifier.contains(Modifier::REVERSED)
+                                && !focus
+                                && cell.symbol() != " "
+                            {
+                                // Draw bold glyphs on their original background during the flash.
+                                cell.modifier.remove(Modifier::REVERSED | Modifier::DIM);
+                                cell.modifier.insert(Modifier::BOLD);
+                            }
+                        }
+                    })?;
+                } else {
+                    surface.draw_terminal(&mut terminal)?;
+                }
                 redraw = false;
             }
             if let Some(error) = app_error.borrow_mut().take() {
                 return Err(error);
             }
-            if surface.exit_requested() {
+            if surface.exit_requested() || yoke::take_terminal_exit_request() {
                 return Ok(());
             }
             if cursor_style != surface.cursor_style() {
@@ -265,7 +304,15 @@ fn run_terminal(mut surface: AppView, clipboard: &TerminalClipboard) -> Result<(
                     .min(POLL_INTERVAL)
             });
             match poll(wait)? {
-                RunEvent::Input(input) => handle_input(&mut surface, input),
+                RunEvent::Input(input) => {
+                    if !matches!(input, Input::Key { release: true, .. })
+                        && !matches!(&input, Input::Mouse(mouse) if matches!(mouse.kind, MouseKind::Move))
+                        && copy_flash_until.take().is_some()
+                    {
+                        redraw = true;
+                    }
+                    handle_input(&mut surface, input);
+                }
                 RunEvent::Redraw => redraw = true,
                 RunEvent::Exit => return Ok(()),
                 _ => {}

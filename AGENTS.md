@@ -4,17 +4,19 @@ Yoke 用 Rust 和 Rig 实现本地编码工作流。参考本地 `../codex/codex
 
 改后端前，先查 `Cargo.lock` 锁定版本的 Rig 源码和测试。优先复用 Rig 的模型、工具和进程接口。调整 shell 权限时，先查本地 Codex 的 `sandboxing`、`linux-sandbox` 和 `windows-sandbox-rs`。
 
+Yoke 的权限语义以本地 Codex 为准。修改权限时，对照 Codex 的权限预设、审批触发条件和 Guardian 判定规则，并用测试覆盖对应行为。shell 按工作区范围和受保护路径启动平台沙箱，避免在每次启动前递归扫描项目。
+
 ## 从哪一层改
 
 | 改动 | 先读 | 需要保留的行为 |
 | --- | --- | --- |
 | 命令行 | [src/main.rs](src/main.rs) | `yoke exec` 执行一轮，接受位置参数或管道输入。stdout 留给回复，`--json` 成功时只写一个 JSON 对象。诊断和 `--verbose` 进度走 stderr，执行失败返回非零退出码。 |
-| 交互界面 | [ui/App.tsx](ui/App.tsx)、[ui/desktop/App.tsx](ui/desktop/App.tsx)、[DESIGN.md](DESIGN.md) | 无参数的 `yoke` 打开 NSH TUI。`yoke-desktop` 通过 `gui` feature 启动 macOS 或 Windows 原生窗口，桌面组件来自 shadcn-nsh 注册表。两个界面通过 `yoke/native` 的 `Conversation` 发送消息和处理审批，凭据留在 Rust。 |
+| 交互界面 | [ui/App.tsx](ui/App.tsx)、[ui/desktop/App.tsx](ui/desktop/App.tsx)、[DESIGN.md](DESIGN.md) | 无参数的 `yoke` 打开 NSH TUI。`yoke-desktop` 通过 `gui` feature 启动 GPUI Kit，使用 NSH 的 GPUI 后端渲染桌面 TSX。两个界面通过 `yoke/native` 的 `Conversation` 发送消息和处理审批，凭据留在 Rust。 |
 | 多轮会话 | [src/conversation.rs](src/conversation.rs)、[src/conversation/sessions.rs](src/conversation/sessions.rs) | 续聊保留本轮模型消息和工具结果。切换模型或权限、取消当前轮、打开已保存会话后，用已完成的对话重建上下文。`Conversation` 在创建时绑定项目实际路径。`rig-memory` 将已完成的提问、回复和思考内容写入 JSONL，项目权限由 Rust 校验。 |
 | 技能 | [src/skills.rs](src/skills.rs) | 项目 `.agents/skills`、个人 `~/.yoke/skills`、个人 `~/.agents/skills` 按优先级排列。`/skills` 在本地列出目录，显式选中的技能以 `SKILL.md` 正文参与一轮模型请求。 |
 | Provider 和凭据 | [src/config.rs](src/config.rs) | `--provider` 优先于配置中的 `provider`。选中命名 Provider 后，从该条目取地址和凭据，`--model` 可以覆盖它的模型。只有未选择 Provider 时才走顶层配置和 `OPENAI_*` 默认值。 |
 | 模型与工具调用 | [src/agent.rs](src/agent.rs) | Rig 发起 Responses 流式请求，Yoke 按权限执行 `function_call`，再用对应的 ID 回传工具结果。 |
-| 权限和审批 | [src/permissions.rs](src/permissions.rs)、[src/conversation/approvals.rs](src/conversation/approvals.rs) | `exec` 默认 `read-only`。TUI 默认 Ask for approval，Yoke 在当前轮处理单次批准或拒绝。工作区文件操作使用目录句柄限制路径并检查硬链接。受限 shell 需要用户批准和平台沙箱，Full Access 以当前进程权限运行。 |
+| 权限和审批 | [src/permissions.rs](src/permissions.rs)、[src/conversation/approvals.rs](src/conversation/approvals.rs) | `exec` 默认 `read-only`。TUI 默认权限取决于目录信任和 Git 项目检测。Ask for approval 与 Approve for me 共用工作区沙箱，分别由用户和模型处理审批。新增命令批准保存为用户级规则，按执行权限和命令匹配。旧规则按原目录生效。工作区文件操作使用目录句柄限制路径并检查硬链接。 |
 
 ## 排查执行问题
 

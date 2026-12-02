@@ -1,17 +1,29 @@
 mod file_tools;
 mod files;
+mod review;
 mod shell;
+#[cfg(unix)]
+mod shell_safety;
 
-use std::{io, path::PathBuf, sync::Arc};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use clap::ValueEnum;
-use rig_core::completion::ToolDefinition;
+use rig_core::{
+    Model, completion::ToolDefinition, providers::openai::responses_api::wire::Responses,
+};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::conversation::approvals::ApprovalRelay;
 use file_tools::FileTool;
 use files::WorkspaceFiles;
+use review::{ReviewAction, ReviewDecision};
+use shell::Shell;
+pub(crate) use shell::ShellPolicy;
 
 pub(crate) struct ToolResult {
     text: String,
@@ -49,27 +61,96 @@ pub enum Permissions {
 pub(crate) struct ToolSet {
     files: Arc<WorkspaceFiles>,
     file_tools: &'static [FileTool],
-    shell: Option<shell::Shell>,
+    shell: Option<Shell>,
+    approve_file_writes: bool,
+}
+
+pub(crate) enum ToolPolicy {
+    Exec(Permissions),
+    Interactive(InteractivePermissions),
+}
+
+#[derive(serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct CommandRule {
+    pub(crate) scope: ShellPolicy,
+    pub(crate) prefix: Vec<String>,
+}
+
+pub(crate) enum CommandApproval {
+    Prefix {
+        commands: Vec<Vec<String>>,
+        candidates: Vec<Vec<String>>,
+        scope: ShellPolicy,
+    },
+    Exact(CommandRule),
+}
+
+pub(crate) struct ToolApproval<'a> {
+    pub agent_id: &'a str,
+    pub relay: &'a ApprovalRelay,
+    pub reviewer: Option<(&'a Model<Responses>, &'a str)>,
+}
+
+impl ToolApproval<'_> {
+    async fn authorize(
+        &self,
+        tool: &str,
+        workspace: &Path,
+        action: ReviewAction<'_>,
+        command: Option<CommandApproval>,
+        summary: String,
+        cancellation: &CancellationToken,
+    ) -> Result<(), ToolResult> {
+        if let Some((model, user_request)) = self.reviewer {
+            return match review::review(model, user_request, workspace, action, cancellation).await
+            {
+                ReviewDecision::Allow if !cancellation.is_cancelled() => Ok(()),
+                ReviewDecision::Allow => Err(ToolResult::error("Tool call cancelled.")),
+                ReviewDecision::Deny(reason) => Err(ToolResult::error(format!(
+                    "Automatic review denied the operation: {reason}"
+                ))),
+                ReviewDecision::Unavailable(reason) => Err(ToolResult::error(format!(
+                    "Automatic review could not be completed. The operation did not run: {reason}"
+                ))),
+            };
+        }
+        let approved = if let Some(command) = command {
+            self.relay
+                .approve_command(self.agent_id, workspace, command, summary)
+                .await
+                .map_err(|error| {
+                    ToolResult::error(format!("Could not save the command approval: {error:#}"))
+                })?
+        } else {
+            self.relay.approve(self.agent_id, tool, summary).await
+        };
+        if approved && !cancellation.is_cancelled() {
+            Ok(())
+        } else {
+            Err(ToolResult::error(format!("{tool} operation refused.")))
+        }
+    }
 }
 
 impl ToolSet {
-    pub(crate) fn new(
-        scope: Permissions,
-        workspace: PathBuf,
-        interactive: bool,
-    ) -> io::Result<Self> {
-        let workspace = Arc::new(workspace);
-        let shell = match scope {
-            Permissions::FullAccess => Some(shell::Shell::new(workspace.clone(), false)),
-            Permissions::WorkspaceWrite if interactive => {
-                Some(shell::Shell::new(workspace.clone(), true))
-            }
-            _ => None,
+    pub(crate) fn new(policy: ToolPolicy, workspace: PathBuf) -> io::Result<Self> {
+        let (scope, mode) = match policy {
+            ToolPolicy::Exec(scope) => (scope, None),
+            ToolPolicy::Interactive(mode) => (mode.scope(), Some(mode)),
         };
+        let workspace = Arc::new(workspace);
+        let shell_policy = match (scope, mode) {
+            (Permissions::FullAccess, _) => Some(ShellPolicy::FullAccess),
+            (Permissions::WorkspaceWrite, Some(_)) => Some(ShellPolicy::Workspace),
+            (Permissions::ReadOnly, Some(_)) => Some(ShellPolicy::ReadOnly),
+            (_, None) => None,
+        };
+        let approve_file_writes = mode.is_some() && scope != Permissions::FullAccess;
         Ok(Self {
             files: Arc::new(WorkspaceFiles::new((*workspace).clone(), scope)?),
-            file_tools: FileTool::allowed(scope),
-            shell,
+            file_tools: FileTool::allowed(scope, approve_file_writes),
+            shell: shell_policy.map(|policy| Shell::new(workspace, policy, mode)),
+            approve_file_writes,
         })
     }
 
@@ -77,7 +158,7 @@ impl ToolSet {
         let mut definitions: Vec<_> = self
             .file_tools
             .iter()
-            .map(|tool| tool.definition())
+            .map(|tool| tool.definition(self.files.scope(), self.approve_file_writes))
             .collect();
         if let Some(shell) = &self.shell {
             definitions.push(shell.definition());
@@ -85,11 +166,15 @@ impl ToolSet {
         definitions
     }
 
+    pub(crate) fn shell_approval_instructions(&self) -> Option<String> {
+        self.shell.as_ref().and_then(Shell::approval_instructions)
+    }
+
     pub(crate) async fn call(
         &self,
         name: &str,
         arguments: Value,
-        approval: Option<(&str, &ApprovalRelay)>,
+        approval: Option<&ToolApproval<'_>>,
         cancellation: &CancellationToken,
     ) -> ToolResult {
         if cancellation.is_cancelled() {
@@ -101,7 +186,11 @@ impl ToolSet {
             return shell.call(arguments, approval, cancellation).await;
         }
         match self.file_tools.iter().find(|tool| tool.name() == name) {
-            Some(tool) => tool.call(self.files.clone(), arguments).await,
+            Some(tool) => {
+                let approval = approval.filter(|_| self.approve_file_writes);
+                tool.call(self.files.clone(), arguments, approval, cancellation)
+                    .await
+            }
             None => ToolResult::error(format!(
                 "Tool {name:?} is blocked by the active permissions."
             )),
@@ -116,12 +205,16 @@ pub(crate) enum InteractivePermissions {
     ApproveForMe,
     FullAccess,
     ReadOnly,
+    Workspace,
+    Untrusted,
 }
 
 impl InteractivePermissions {
     pub(crate) fn scope(self) -> Permissions {
         match self {
-            Self::Ask | Self::ApproveForMe => Permissions::WorkspaceWrite,
+            Self::Ask | Self::ApproveForMe | Self::Workspace | Self::Untrusted => {
+                Permissions::WorkspaceWrite
+            }
             Self::FullAccess => Permissions::FullAccess,
             Self::ReadOnly => Permissions::ReadOnly,
         }

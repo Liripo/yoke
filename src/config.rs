@@ -13,9 +13,11 @@ use serde::Deserialize;
 use url::Url;
 
 use crate::agent::AgentConfig;
+use crate::permissions::CommandRule;
 
 pub(crate) use editor::{
-    ProviderSettings, config_revision, load_provider_settings, save_default_model, save_provider,
+    ProviderSettings, config_revision, load_provider_settings, save_command_rule,
+    save_default_model, save_project_trust, save_provider,
 };
 
 pub(crate) fn expand_home(path: &Path) -> PathBuf {
@@ -44,6 +46,92 @@ struct FileConfig {
     provider: Option<String>,
     #[serde(default)]
     providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    projects: BTreeMap<String, ProjectConfig>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ProjectTrust {
+    Trusted,
+    Untrusted,
+}
+
+#[derive(Deserialize)]
+struct ProjectConfig {
+    trust_level: Option<ProjectTrust>,
+    #[serde(default)]
+    command_approvals: Vec<CommandRule>,
+}
+
+#[derive(Deserialize)]
+struct CommandRulesConfig {
+    #[serde(default)]
+    command_approvals: Vec<CommandRule>,
+    #[serde(default)]
+    projects: BTreeMap<String, ProjectConfig>,
+}
+
+pub(crate) fn command_rules(directory: &Path) -> Result<Vec<CommandRule>> {
+    let key = directory.to_string_lossy();
+    let mut rules = read_config()?
+        .projects
+        .remove(key.as_ref())
+        .map(|project| project.command_approvals)
+        .unwrap_or_default();
+    if let Some(path) = command_rules_path() {
+        let mut saved = parse_command_rules(&path, &read_config_source(&path)?)?;
+        rules.extend(saved.command_approvals);
+        if let Some(project) = saved.projects.remove(key.as_ref()) {
+            rules.extend(project.command_approvals);
+        }
+    }
+    Ok(rules)
+}
+
+fn command_rules_path() -> Option<PathBuf> {
+    config_path().map(|path| path.with_file_name("rules").join("commands.toml"))
+}
+
+fn parse_command_rules(path: &Path, source: &str) -> Result<CommandRulesConfig> {
+    toml::from_str(source).map_err(|error| config_parse_error(path, source, error.span()))
+}
+
+pub(crate) enum TerminalProject {
+    Standalone,
+    TrustRequired(PathBuf),
+    Trusted(PathBuf),
+    Untrusted(PathBuf),
+}
+
+pub(crate) fn terminal_project(directory: &Path) -> Result<TerminalProject> {
+    let config = read_config()?;
+    // A directory entry takes precedence over its Git project's trust entry.
+    for candidate in directory.ancestors() {
+        let repository = match candidate.join(".git").symlink_metadata() {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error).context("检查 Git 项目目录失败"),
+        };
+        if candidate == directory || repository {
+            let key = candidate.to_string_lossy();
+            if let Some(project) = config.projects.get(key.as_ref()) {
+                match project.trust_level {
+                    Some(ProjectTrust::Trusted) => {
+                        return Ok(TerminalProject::Trusted(candidate.to_owned()));
+                    }
+                    Some(ProjectTrust::Untrusted) => {
+                        return Ok(TerminalProject::Untrusted(candidate.to_owned()));
+                    }
+                    None => {}
+                }
+            }
+        }
+        if repository {
+            return Ok(TerminalProject::TrustRequired(candidate.to_owned()));
+        }
+    }
+    Ok(TerminalProject::Standalone)
 }
 
 #[derive(Deserialize)]
@@ -312,7 +400,7 @@ fn read_config() -> Result<FileConfig> {
     parse_file_config(&path, &read_config_source(&path)?)
 }
 
-fn config_path() -> Option<PathBuf> {
+pub(crate) fn config_path() -> Option<PathBuf> {
     env::home_dir()
         .filter(|path| !path.as_os_str().is_empty())
         .map(|home| home.join(".yoke").join("config.toml"))

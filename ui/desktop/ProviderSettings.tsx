@@ -2,10 +2,12 @@ import { batch, computed, effect, signal, Text, View } from "nsh";
 import type { JSX, ViewRef } from "nsh";
 import { Conversation } from "yoke/native";
 
-import { rounded, shape } from "./shadcn/theme";
-import { Button } from "./shadcn/ui/button";
+import { colors } from "./shadcn/theme";
+import { Button, IconButton } from "./shadcn/ui/button";
+import { Card } from "./shadcn/ui/card";
+import { Field, FieldDescription, FieldLabel } from "./shadcn/ui/field";
 import { Input } from "./shadcn/ui/input";
-import { Plus } from "./shadcn/ui/lib/icons";
+import { ChevronDown, ChevronRight, Plus, X } from "./shadcn/ui/lib/icons";
 import { ListboxEmpty } from "./shadcn/ui/lib/listbox";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "./shadcn/ui/select";
 
@@ -20,22 +22,21 @@ type ModelListing =
   | { kind: "ready"; models: string[] }
   | { kind: "failed"; message: string };
 
-const panel = "border border-border bg-card";
-const fieldLabel = "text-xs font-semibold text-foreground";
-const inputOptions = { autoCapitalize: "none", autoCorrect: false } as const;
 const providerValue = (name: string) => `provider:${name}`;
 const modelValue = (id: string) => `model:${id}`;
+
+const inputOptions = { autoCapitalize: "none", autoCorrect: false } as const;
 
 function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
-function Field(props: { label: string; children?: JSX.Element }) {
+function SettingField(props: { label: string; class?: string; children?: JSX.Element }) {
   return (
-    <View class="min-w-0 gap-1.5">
-      <Text class={fieldLabel}>{props.label}</Text>
+    <Field class={`min-w-0 ${props.class ?? ""}`}>
+      <FieldLabel>{props.label}</FieldLabel>
       {props.children}
-    </View>
+    </Field>
   );
 }
 
@@ -62,6 +63,7 @@ function SettingsSelect(props: {
         searchable={!!props.searchLabel}
         searchPlaceholder={props.searchLabel}
         searchAccessibilityLabel={props.searchLabel}
+        searchClass="text-sm"
         empty={<ListboxEmpty label="未找到匹配项" />}
       >
         <Each of={props.choices} key={(choice) => choice.value}>
@@ -82,6 +84,7 @@ function defaultModel(snapshot: ProviderSnapshot): DefaultModel {
 
 function DefaultModelSettings(props: {
   snapshot: ProviderSnapshot;
+  compact: boolean;
   disabled: boolean;
   onSave: (snapshot: ProviderSnapshot) => void;
 }) {
@@ -93,7 +96,7 @@ function DefaultModelSettings(props: {
   const savedNotice = signal(false);
   const disabled = () => props.disabled || saving();
   const providerChoices = computed(() => [
-    { value: providerValue(""), title: "顶层配置" },
+    { value: providerValue(""), title: "全局配置" },
     ...props.snapshot.providers.map(({ name }) => ({ value: providerValue(name), title: name })),
   ]);
   const knownModels = computed(() => {
@@ -107,11 +110,12 @@ function DefaultModelSettings(props: {
   const manual = signal(false);
   const modelChoices = computed(() => [
     ...knownModels().map((id) => ({ value: modelValue(id), title: id })),
-    { value: "custom", title: "输入模型 ID…" },
+    { value: "custom", title: "手动输入…" },
   ]);
   const useManual = () => manual() || (!!current().model && !knownModels().includes(current().model));
   const selection = () => useManual() ? "custom" : current().model ? modelValue(current().model) : null;
   const changed = () => current().provider !== saved().provider || current().model.trim() !== saved().model;
+  const sideBySide = () => !props.compact && knownModels().length > 0;
 
   function update(next: DefaultModel) {
     batch(() => {
@@ -162,39 +166,59 @@ function DefaultModelSettings(props: {
   }
 
   return (
-    <View class="gap-3">
-      <Text testID="default-model-heading" role="header" class="text-lg font-semibold text-foreground">默认模型</Text>
-      <View class={`${panel} gap-3 p-4`} style={rounded(shape.container)}>
-        <Field label="Provider">
-          <SettingsSelect
-            testID="default-provider"
-            label="默认 Provider"
-            value={providerValue(current().provider)}
-            choices={providerChoices()}
-            disabled={disabled()}
-            onChange={chooseProvider}
-          />
-        </Field>
-        <If when={knownModels().length > 0}>
-          <Field label="模型">
+    <View class="w-full gap-4">
+      <View class="flex-row items-center justify-between gap-2">
+        <Text testID="default-model-heading" role="header" class="text-lg font-semibold text-foreground">默认模型</Text>
+        <View class="flex-row items-center gap-2">
+          <If when={savedNotice()}>
+            <Text testID="default-model-saved" accessibilityLiveRegion="polite" class="text-sm text-muted-foreground">已保存</Text>
+          </If>
+          <Button
+            testID="save-default-model"
+            size="default"
+            variant={changed() ? "default" : "ghost"}
+            disabled={props.disabled || !changed() || !current().model.trim()}
+            busy={saving()}
+            onPress={save}
+          >
+            保存默认模型
+          </Button>
+        </View>
+      </View>
+      <Card class="px-4" style={{ gap: 16 }}>
+        <View class={`gap-4 ${sideBySide() ? "flex-row" : "flex-col"}`}>
+          <SettingField label="提供商" class={sideBySide() ? "flex-1" : undefined}>
             <SettingsSelect
-              testID="default-model"
-              label="默认模型"
-              placeholder="选择模型"
+              testID="default-provider"
+              label="默认提供商"
+              value={providerValue(current().provider)}
+              choices={providerChoices()}
               disabled={disabled()}
-              value={selection()}
-              choices={modelChoices()}
-              onChange={chooseModel}
+              onChange={chooseProvider}
             />
-          </Field>
-        </If>
+          </SettingField>
+          <If when={knownModels().length > 0}>
+            <SettingField label="模型" class={sideBySide() ? "flex-1" : undefined}>
+              <SettingsSelect
+                testID="default-model"
+                label="默认模型"
+                placeholder="选择模型"
+                searchLabel="搜索模型"
+                disabled={disabled()}
+                value={selection()}
+                choices={modelChoices()}
+                onChange={chooseModel}
+              />
+            </SettingField>
+          </If>
+        </View>
         <If when={!knownModels().length || useManual()}>
-          <Field label="模型 ID">
+          <SettingField label="模型 ID">
             <Input
               {...inputOptions}
               testID="default-model-id"
               accessibilityLabel="默认模型 ID"
-              placeholder="输入模型 ID"
+              placeholder="例如 deepseek-v4.1-flash"
               autoFocus={manual()}
               disabled={disabled()}
               value={current().model}
@@ -202,32 +226,17 @@ function DefaultModelSettings(props: {
               submitBehavior="submit"
               onSubmit={save}
             />
-          </Field>
+          </SettingField>
         </If>
         <If when={!current().provider && props.snapshot.environmentModel}>
-          <Text class="text-xs leading-5 text-muted-foreground">
-            当前环境中的 OPENAI_MODEL 优先于顶层配置。
+          <Text class="text-sm leading-5 text-muted-foreground">
+            全局配置优先使用环境变量 OPENAI_MODEL 指定的模型。
           </Text>
         </If>
         <If when={failure()}>
           <Text testID="default-model-error" role="alert" class="text-sm text-destructive">{failure()}</Text>
         </If>
-        <View class="flex-row flex-wrap items-center justify-between gap-2">
-          <Button
-            testID="save-default-model"
-            size="sm"
-            variant="outline"
-            disabled={props.disabled || !changed() || !current().model.trim()}
-            busy={saving()}
-            onPress={save}
-          >
-            保存默认模型
-          </Button>
-          <If when={savedNotice()}>
-            <Text testID="default-model-saved" accessibilityLiveRegion="polite" class="text-xs text-muted-foreground">默认模型已保存</Text>
-          </If>
-        </View>
-      </View>
+      </Card>
     </View>
   );
 }
@@ -244,12 +253,14 @@ function ProviderEditor(props: {
   const baseUrl = signal(initial?.baseUrl ?? "");
   const apiKey = signal("");
   const model = signal(initial?.model ?? "");
-  const models = signal(initial?.models.join("\n") ?? "");
+  const models = signal([...new Set([initial?.model ?? "", ...(initial?.models ?? [])].filter(Boolean))]);
+  const manual = signal(false);
+  const modelId = signal("");
   const listing = signal<ModelListing>({ kind: "idle" });
   const choices = computed(() => {
     const result = listing();
     return result.kind === "ready"
-      ? result.models.map((id) => ({ value: id, title: id }))
+      ? result.models.filter((id) => !models().includes(id)).map((id) => ({ value: id, title: id }))
       : [];
   });
   const listingError = () => {
@@ -259,6 +270,28 @@ function ProviderEditor(props: {
   const saving = signal(false);
   const failure = signal("");
   const disabled = () => props.disabled || saving();
+  const canSave = () => !disabled() && !!name().trim() && !!baseUrl().trim();
+
+  function addModel(value: string) {
+    const id = value.trim();
+    if (!id || models().includes(id) || disabled()) return;
+    batch(() => {
+      models.update((items) => [...items, id]);
+      if (!model()) model.set(id);
+      modelId.set("");
+      manual.set(false);
+      failure.set("");
+    });
+  }
+
+  function removeModel(id: string) {
+    const remaining = models().filter((item) => item !== id);
+    batch(() => {
+      models.set(remaining);
+      if (model() === id) model.set(remaining[0] ?? "");
+      failure.set("");
+    });
+  }
 
   async function fetchModels() {
     if (disabled() || listing().kind === "loading") return;
@@ -277,7 +310,7 @@ function ProviderEditor(props: {
   }
 
   function save(makeDefault: boolean) {
-    if (disabled()) return;
+    if (!canSave() || (makeDefault && !model())) return;
     saving.set(true);
     let snapshot: ProviderSnapshot;
     try {
@@ -285,13 +318,13 @@ function ProviderEditor(props: {
         initial?.name ?? name().trim(),
         baseUrl().trim(),
         model().trim(),
-        models().split(/\r?\n/).map((id) => id.trim()).filter(Boolean),
+        models(),
         apiKey().trim() || null,
         initial === undefined,
         makeDefault,
       );
     } catch (error: unknown) {
-      failure.set(`无法保存 Provider。 ${errorMessage(error)}`);
+      failure.set(`无法保存提供商。 ${errorMessage(error)}`);
       return;
     } finally {
       saving.set(false);
@@ -308,36 +341,34 @@ function ProviderEditor(props: {
   }
 
   return (
-    <View testID="provider-editor" class={`${panel} gap-3 p-4`} style={rounded(shape.container)}>
-      <Text role="header" class="text-sm font-semibold text-foreground">
-        {initial ? `编辑 ${initial.name}` : "添加 Provider"}
-      </Text>
-      <Field label="Provider 别名">
-        <Input
-          {...inputOptions}
-          testID="provider-name"
-          accessibilityLabel="Provider 别名"
-          autoFocus={!initial}
-          readonly={!!initial}
-          disabled={disabled()}
-          value={name()}
-          onChange={change(name.set)}
-          placeholder="例如 deepseek"
-        />
-      </Field>
-      <Field label="API 基础地址">
+    <View testID="provider-editor" class="gap-4 border-t bg-background p-4" style={{ borderColor: colors.line }}>
+      <If when={!initial}>
+        <SettingField label="提供商名称">
+          <Input
+            {...inputOptions}
+            testID="provider-name"
+            accessibilityLabel="提供商名称"
+            autoFocus
+            disabled={disabled()}
+            value={name()}
+            onChange={change(name.set)}
+            placeholder="例如 deepseek"
+          />
+        </SettingField>
+      </If>
+      <SettingField label="API 地址">
         <Input
           {...inputOptions}
           testID="provider-base-url"
-          accessibilityLabel="API 基础地址"
+          accessibilityLabel="API 地址"
           autoFocus={!!initial}
           disabled={disabled()}
           value={baseUrl()}
           onChange={change(baseUrl.set, true)}
           placeholder="https://api.example.com/v1"
         />
-      </Field>
-      <Field label="API 密钥">
+      </SettingField>
+      <SettingField label="API 密钥">
         <Input
           {...inputOptions}
           testID="provider-api-key"
@@ -346,76 +377,102 @@ function ProviderEditor(props: {
           disabled={disabled()}
           value={apiKey()}
           onChange={change(apiKey.set, true)}
-          placeholder={initial?.hasCredentials ? "已配置，留空则保留" : "输入密钥或 $环境变量名"}
+          placeholder={initial?.hasCredentials ? "已配置，留空保留现有密钥" : "输入 API 密钥"}
         />
-        <Text class="text-xs leading-5 text-muted-foreground">以 $NAME 引用环境变量。</Text>
-      </Field>
-      <Field label="主要模型 ID（可选）">
-        <View class="flex-row items-center gap-2">
-          <Input
-            {...inputOptions}
-            testID="provider-model"
-            accessibilityLabel="主要模型 ID"
-            class="min-w-0 flex-1"
-            disabled={disabled()}
-            value={model()}
-            onChange={change(model.set)}
-            placeholder="输入模型 ID"
-          />
-          <Button
-            testID="fetch-provider-models"
-            size="sm"
-            variant="outline"
-            disabled={disabled() || !baseUrl().trim() || (!apiKey().trim() && !initial?.hasCredentials)}
-            busy={listing().kind === "loading"}
-            onPress={() => { void fetchModels(); }}
-          >
-            获取模型
-          </Button>
+        <FieldDescription>也可以填 $变量名，从环境变量读取密钥。</FieldDescription>
+      </SettingField>
+      <View class="gap-2 border-t pt-4" style={{ borderColor: colors.line }}>
+        <View class="flex-row flex-wrap items-center justify-between gap-2">
+          <Text role="header" class="text-base font-semibold text-foreground">可用模型</Text>
+          <View class="flex-row gap-1">
+            <Button
+              testID="fetch-provider-models"
+              size="lg"
+              variant="outline"
+              disabled={disabled() || !baseUrl().trim() || (!apiKey().trim() && !initial?.hasCredentials)}
+              busy={listing().kind === "loading"}
+              onPress={() => { void fetchModels(); }}
+            >
+              获取模型列表
+            </Button>
+            <Button testID="manual-provider-model" variant="ghost" size="lg" icon={Plus} disabled={disabled()} onPress={() => manual.update((open) => !open)}>
+              {manual() ? "取消手动添加" : "手动添加"}
+            </Button>
+          </View>
         </View>
+        <If when={models().length > 0} else={
+          <Text class="text-sm text-muted-foreground">获取模型列表后选择要添加的模型。</Text>
+        }>
+          <Each of={models()} key={(id) => id}>
+            {(id) => (
+              <View class="min-w-0 flex-row items-center gap-2 border-b py-1" style={{ borderColor: colors.line }}>
+                <Text class="min-w-0 flex-1 truncate text-sm text-foreground" tooltip={id()}>{id()}</Text>
+                <If when={model() === id()} else={
+                  <Button variant="ghost" size="lg" disabled={disabled()} onPress={() => model.set(id())}>
+                    设为默认
+                  </Button>
+                }>
+                  <Text class="text-sm text-muted-foreground" tooltip="此提供商的默认模型">默认</Text>
+                </If>
+                <IconButton icon={X} size="sm" disabled={disabled()} accessibilityLabel={`移除模型 ${id()}`} onPress={() => removeModel(id())} />
+              </View>
+            )}
+          </Each>
+        </If>
         <If when={choices().length > 0}>
           <SettingsSelect
             testID="provider-fetched-model"
-            label="已发现的文本模型"
+            label="添加模型"
             searchLabel="搜索模型"
-            value={choices().some(({ value }) => value === model()) ? model() : null}
-            placeholder={`从 ${choices().length} 个文本模型中选择`}
+            value={null}
+            placeholder="选择要添加的模型"
             choices={choices()}
             disabled={disabled()}
-            onChange={(value) => change(model.set)({ value })}
+            onChange={addModel}
           />
         </If>
         <If when={listing().kind === "ready" && choices().length === 0}>
-          <Text accessibilityLiveRegion="polite" class="text-xs text-muted-foreground">服务未返回可用的文本模型。</Text>
+          <Text accessibilityLiveRegion="polite" class="text-sm text-muted-foreground">
+            {models().length ? "没有可添加的新模型。" : "提供商未返回可用模型，可以手动添加。"}
+          </Text>
         </If>
         <If when={listingError()}>
-          <Text testID="provider-model-fetch-error" role="alert" class="text-xs text-destructive">{listingError()}</Text>
+          <Text testID="provider-model-fetch-error" role="alert" class="text-sm text-destructive">{listingError()}</Text>
         </If>
-      </Field>
-      <Field label="其他模型 ID（可选）">
-        <Input
-          {...inputOptions}
-          testID="provider-models"
-          accessibilityLabel="其他模型 ID，每行一个"
-          multiline
-          style={{ height: 72 }}
-          disabled={disabled()}
-          value={models()}
-          onChange={change(models.set)}
-          placeholder="每行填写一个模型 ID"
-        />
-      </Field>
+        <If when={manual()}>
+          <SettingField label="模型 ID">
+            <View class="flex-row items-center gap-2">
+              <Input
+                {...inputOptions}
+                testID="provider-model"
+                accessibilityLabel="模型 ID"
+                class="min-w-0 flex-1"
+                autoFocus
+                disabled={disabled()}
+                value={modelId()}
+                placeholder="例如 deepseek-v4.1-flash"
+                onChange={change(modelId.set)}
+                submitBehavior="submit"
+                onSubmit={() => addModel(modelId())}
+              />
+              <Button size="lg" variant="outline" disabled={disabled() || !modelId().trim() || models().includes(modelId().trim())} onPress={() => addModel(modelId())}>
+                添加
+              </Button>
+            </View>
+          </SettingField>
+        </If>
+      </View>
       <If when={failure()}>
         <Text testID="provider-save-error" role="alert" class="text-sm text-destructive">{failure()}</Text>
       </If>
       <View class="flex-row flex-wrap items-center justify-end gap-2">
-        <Button testID="cancel-provider" size="sm" variant="ghost" disabled={disabled()} onPress={props.onCancel}>
+        <Button testID="cancel-provider" size="lg" variant="ghost" disabled={disabled()} onPress={props.onCancel}>
           取消
         </Button>
-        <Button testID="save-provider" size="sm" variant="outline" disabled={disabled()} onPress={() => save(false)}>
-          保存 Provider
+        <Button testID="save-provider" size="lg" variant="outline" disabled={!canSave()} onPress={() => save(false)}>
+          保存
         </Button>
-        <Button testID="save-provider-as-default" size="sm" disabled={disabled() || !model().trim()} onPress={() => save(true)}>
+        <Button testID="save-provider-as-default" size="lg" disabled={!canSave() || !model()} onPress={() => save(true)}>
           保存并设为默认
         </Button>
       </View>
@@ -424,6 +481,7 @@ function ProviderEditor(props: {
 }
 
 export function ProviderSettings(props: {
+  compact: boolean;
   disabled: boolean;
   fetchModels: Conversation["fetchProviderModels"];
   onSave: () => void;
@@ -442,7 +500,7 @@ export function ProviderSettings(props: {
         failure.set("");
       });
     } catch (error: unknown) {
-      failure.set(`无法读取 Provider 和模型设置。 ${errorMessage(error)}`);
+      failure.set(`无法读取模型设置。 ${errorMessage(error)}`);
     }
   }
 
@@ -461,6 +519,21 @@ export function ProviderSettings(props: {
     props.onSave();
   }
 
+  function renderEditor(editing: Editor) {
+    return (
+      <ProviderEditor
+        editor={editing}
+        disabled={props.disabled}
+        fetchModels={props.fetchModels}
+        onCancel={closeEditor}
+        onSave={(next) => batch(() => {
+          apply(next);
+          closeEditor();
+        })}
+      />
+    );
+  }
+
   load();
   effect(() => {
     if (!editor() && returnFocus) {
@@ -470,75 +543,82 @@ export function ProviderSettings(props: {
   });
 
   return (
-    <View class="gap-7">
+    <View class="w-full gap-7">
       <If when={snapshot()} else={
         <View class="items-start gap-2">
           <Text role="alert" class="text-sm text-destructive">{failure()}</Text>
-          <Button size="sm" variant="outline" disabled={props.disabled} onPress={load}>重新读取设置</Button>
+          <Button size="lg" variant="outline" disabled={props.disabled} onPress={load}>重新读取设置</Button>
         </View>
       }>
         {(settings) => (
-          <View class="gap-7">
-            <DefaultModelSettings snapshot={settings()} disabled={props.disabled} onSave={apply} />
-            <View class="gap-3">
+          <View class="w-full gap-7">
+            <DefaultModelSettings snapshot={settings()} compact={props.compact} disabled={props.disabled} onSave={apply} />
+            <View class="w-full gap-3">
               <View class="flex-row flex-wrap items-center justify-between gap-2">
-                <Text testID="provider-settings-heading" role="header" class="text-lg font-semibold text-foreground">模型服务</Text>
+                <Text testID="provider-settings-heading" role="header" class="text-lg font-semibold text-foreground">模型提供商</Text>
                 <Button
                   ref={addProviderButton}
                   testID="add-provider"
                   variant="outline"
-                  size="sm"
+                  size="lg"
                   icon={Plus}
                   disabled={props.disabled || !!editor()}
                   onPress={() => openEditor({ kind: "create" }, () => addProviderButton?.focus())}
                 >
-                  添加 Provider
+                  添加提供商
                 </Button>
               </View>
-              <If when={editor()}>
-                {(editing) => (
-                  <ProviderEditor
-                    editor={editing()}
-                    disabled={props.disabled}
-                    fetchModels={props.fetchModels}
-                    onCancel={closeEditor}
-                    onSave={(next) => batch(() => {
-                      apply(next);
-                      closeEditor();
-                    })}
-                  />
-                )}
-              </If>
-              <View class={panel} style={rounded(shape.container)}>
-                <If when={settings().providers.length > 0} else={
-                  <Text class="px-4 py-3.5 text-sm text-muted-foreground">添加 Provider 后，可以为其配置地址、密钥和模型。</Text>
-                }>
-                  <Each of={settings().providers} key={(provider) => provider.name}>
-                    {(provider, index) => {
-                      let editButton: ViewRef | undefined;
-                      return (
-                        <View class={`min-w-0 flex-row items-center gap-3 px-4 py-3.5 ${index() ? "border-t border-border" : ""}`}>
+              <Card style={{ paddingVertical: 0, gap: 0 }}>
+                <If when={!settings().providers.length && !editor()}>
+                  <Text class="px-4 py-3.5 text-sm text-muted-foreground">还没有添加模型提供商。</Text>
+                </If>
+                <Each of={settings().providers} key={(provider) => provider.name}>
+                  {(provider, index) => {
+                    let editButton: ViewRef | undefined;
+                    const editing = () => {
+                      const current = editor();
+                      return current?.kind === "edit" && current.provider.name === provider().name ? current : undefined;
+                    };
+                    const count = () => new Set([provider().model, ...provider().models].filter(Boolean)).size;
+                    return (
+                      <View class={index() ? "min-w-0 border-t" : "min-w-0"} style={{ borderColor: colors.line }}>
+                        <View class="min-w-0 flex-row items-center gap-3 px-4 py-3.5">
                           <View class="min-w-0 flex-1 gap-1">
-                            <Text class="truncate text-sm font-semibold text-foreground" tooltip={provider().name}>{provider().name}</Text>
-                            <Text class="truncate text-xs text-muted-foreground" tooltip={provider().baseUrl}>{provider().baseUrl}</Text>
+                            <View class="min-w-0 flex-row items-center gap-2">
+                              <Text class="min-w-0 shrink truncate text-base font-medium text-foreground" tooltip={provider().name}>{provider().name}</Text>
+                              <If when={settings().defaultProvider === provider().name}>
+                                <Text class="shrink-0 text-sm text-muted-foreground">默认</Text>
+                              </If>
+                            </View>
+                            <Text class="truncate text-sm text-muted-foreground" tooltip={provider().baseUrl}>{provider().baseUrl}</Text>
                           </View>
+                          <Text class="shrink-0 text-sm text-muted-foreground">{count()} 个模型</Text>
                           <Button
                             ref={editButton}
                             testID={`edit-provider-${provider().name}`}
-                            accessibilityLabel={`编辑 Provider ${provider().name}`}
+                            accessibilityLabel={`${editing() ? "收起" : "编辑"}提供商 ${provider().name}`}
                             variant="ghost"
-                            size="sm"
-                            disabled={props.disabled || !!editor()}
-                            onPress={() => openEditor({ kind: "edit", provider: provider() }, () => editButton?.focus())}
+                            size="lg"
+                            icon={editing() ? ChevronDown : ChevronRight}
+                            disabled={props.disabled || (!!editor() && !editing())}
+                            style={editing() ? { backgroundColor: colors.muted } : undefined}
+                            onPress={() => {
+                              if (editing()) closeEditor();
+                              else openEditor({ kind: "edit", provider: provider() }, () => editButton?.focus());
+                            }}
                           >
-                            编辑
+                            {editing() ? "收起" : "编辑"}
                           </Button>
                         </View>
-                      );
-                    }}
-                  </Each>
+                        <If when={editing()}>{(current) => renderEditor(current())}</If>
+                      </View>
+                    );
+                  }}
+                </Each>
+                <If when={editor()?.kind === "create"}>
+                  {renderEditor({ kind: "create" })}
                 </If>
-              </View>
+              </Card>
             </View>
           </View>
         )}

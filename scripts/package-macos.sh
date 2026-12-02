@@ -41,8 +41,13 @@ short_version=${version%%[-+]*}
 disk="$stage/disk"
 app="$disk/Yoke.app"
 iconset="$stage/Yoke.iconset"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$iconset"
+resources="$app/Contents/Resources"
+licenses="$resources/licenses/shadcn-nsh"
+shadcn="$repo/ui/desktop/shadcn"
+mkdir -p "$app/Contents/MacOS" "$licenses" "$iconset"
 install -m 755 "$binary" "$app/Contents/MacOS/$executable"
+install -m 644 "$repo/LICENSE" "$repo/THIRD-PARTY-NOTICES" "$resources/"
+install -m 644 "$shadcn/LICENSE" "$shadcn/LICENSE-APACHE" "$shadcn/NOTICE" "$licenses/"
 
 for size in 16 32 128 256 512; do
   double=$((size * 2))
@@ -51,7 +56,7 @@ for size in 16 32 128 256 512; do
   sips -z "$double" "$double" "$repo/assets/yoke-brand-mark.png" \
     --out "$iconset/icon_${size}x${size}@2x.png" >/dev/null
 done
-iconutil -c icns "$iconset" -o "$app/Contents/Resources/Yoke.icns"
+iconutil -c icns "$iconset" -o "$resources/Yoke.icns"
 
 plist="$app/Contents/Info.plist"
 plutil -create xml1 "$plist"

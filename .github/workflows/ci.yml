@@ -131,6 +131,27 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
+  linux-desktop:
+    name: Linux x64 desktop check
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust and desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev pkg-config libfontconfig-dev libfreetype-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev libvulkan1
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - name: Check bundled and hot-reload builds
+        run: |
+          cargo check --locked --features gui --bin yoke-desktop
+          cargo check --locked --features gui-dev --bin yoke-desktop
+
   windows:
     name: Windows x64 (${{ matrix.variant }})
     runs-on: windows-2025

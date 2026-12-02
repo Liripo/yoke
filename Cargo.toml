@@ -3,13 +3,22 @@ name = "yoke"
 version = "0.1.0"
 edition = "2024"
 description = "An agent"
-license = "GPL-3.0-only"
+license = "MIT"
 default-run = "yoke"
 
 [features]
 editor-types = ["dep:nsh-bundler", "dep:nsh-js", "nsh-core/declarations"]
-gui = ["dep:dispatch2", "dep:nsh-base", "dep:nsh-platform-macos", "dep:nsh-platform-windows", "dep:objc2-app-kit", "nsh-bundler/bundle"]
-gui-dev = ["gui", "dep:nsh-bundler", "dep:nsh-dev", "dep:nsh-js", "nsh-platform-macos/dev", "nsh-platform-windows/dev"]
+gui = [
+    "dep:dispatch2",
+    "dep:gpui-kit",
+    "dep:nsh-base",
+    "dep:nsh-platform-gpui",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-foundation",
+    "nsh-bundler/bundle",
+]
+gui-dev = ["gui", "dep:nsh-dev", "dep:nsh-js", "nsh-platform-gpui/dev"]
 tui-dev = ["dep:nsh-bundler", "dep:nsh-dev", "dep:nsh-js", "nsh-platform-tui/dev"]
 
 [[bin]]
@@ -30,12 +39,12 @@ clap = { version = "4.5", features = ["derive"] }
 csv = "1"
 futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
-nsh-base = { version = "0.7.2", default-features = false, optional = true }
-nsh-bundler = { version = "0.7.2", default-features = false, features = ["bundle"], optional = true }
-nsh-core = "0.7.2"
-nsh-dev = { version = "0.7.2", default-features = false, features = ["server"], optional = true }
-nsh-js = { version = "0.7.2", default-features = false, optional = true }
-nsh-platform-tui = { version = "0.7.2", default-features = false, features = ["js", "run-app"] }
+nsh-base = { version = "=0.7.2", default-features = false, optional = true }
+nsh-bundler = { version = "=0.7.2", default-features = false, features = ["bundle"], optional = true }
+nsh-core = "=0.7.2"
+nsh-dev = { version = "=0.7.2", default-features = false, features = ["server"], optional = true }
+nsh-js = { version = "=0.7.2", default-features = false, optional = true }
+nsh-platform-tui = { version = "=0.7.2", default-features = false, features = ["js", "run-app"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rig-core = { version = "=0.47.1", default-features = false, features = ["reqwest", "rustls"] }
@@ -57,18 +66,34 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+tree-sitter = "0.25.10"
+tree-sitter-bash = "0.25.1"
 
 [target.'cfg(windows)'.dependencies]
-nsh-platform-windows = { version = "0.7.2", default-features = false, features = ["js", "svg"], optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 workbench-appcontainer = "=0.7.0"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
+gpui-kit = { version = "=0.11.0", default-features = false, features = ["gpui-fast"], optional = true }
+nsh-platform-gpui = { git = "https://github.com/longbridge/nsh", rev = "0c29b5e3351128f489fe53bfb167160801707191", default-features = false, features = ["js", "svg", "runtime-shaders"], optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { version = "0.3.1", optional = true }
-nsh-platform-macos = { version = "0.7.2", default-features = false, features = ["js", "svg"], optional = true }
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSOpenPanel", "NSSavePanel"], optional = true }
+objc2 = { version = "0.6", optional = true }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSImage", "NSOpenPanel", "NSSavePanel", "NSWorkspace"], optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSData", "NSString", "NSURL"], optional = true }
 
 [build-dependencies]
-nsh-base = { version = "0.7.2", default-features = false, optional = true }
-nsh-bundler = { version = "0.7.2", default-features = false }
-nsh-core = "0.7.2"
+nsh-base = { version = "=0.7.2", default-features = false, optional = true }
+nsh-bundler = { version = "=0.7.2", default-features = false }
+nsh-core = "=0.7.2"
+
+# The GPUI backend is distributed in the NSH repository. Use its v0.7.2
+# revision throughout so the host, bundler and native registry share NSH types.
+[patch.crates-io]
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "0c29b5e3351128f489fe53bfb167160801707191" }
+nsh-bundler = { git = "https://github.com/longbridge/nsh", rev = "0c29b5e3351128f489fe53bfb167160801707191" }
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "0c29b5e3351128f489fe53bfb167160801707191" }
+nsh-dev = { git = "https://github.com/longbridge/nsh", rev = "0c29b5e3351128f489fe53bfb167160801707191" }
+nsh-js = { git = "https://github.com/longbridge/nsh", rev = "0c29b5e3351128f489fe53bfb167160801707191" }
+nsh-platform-tui = { git = "https://github.com/longbridge/nsh", rev = "0c29b5e3351128f489fe53bfb167160801707191" }

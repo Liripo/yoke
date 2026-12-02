@@ -5,8 +5,13 @@ use rig_core::completion::{ToolDefinition, message::ToolName};
 use rig_tools::{MAX_BYTES, Replacement, SearchArgs, edit, find, render};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use tokio_util::sync::CancellationToken;
 
-use super::{Permissions, ToolResult, files::WorkspaceFiles};
+use super::{
+    Permissions, ToolApproval, ToolResult,
+    files::{ApprovedWrite, WorkspaceFiles},
+    review::ReviewAction,
+};
 
 #[derive(Clone, Copy)]
 pub(super) enum FileTool {
@@ -20,10 +25,16 @@ pub(super) enum FileTool {
     Csv,
 }
 
+enum FileAction {
+    Complete(String),
+    NeedsApproval(ApprovedWrite, String),
+}
+
 impl FileTool {
-    pub(super) fn allowed(scope: Permissions) -> &'static [Self] {
+    pub(super) fn allowed(scope: Permissions, approve_file_writes: bool) -> &'static [Self] {
         use FileTool::*;
         match scope {
+            Permissions::ReadOnly if approve_file_writes => &[Read, List, Glob, Grep, Write],
             Permissions::ReadOnly => &[Read, List, Glob, Grep],
             _ => &[Read, List, Glob, Grep, Write, Edit, Patch, Csv],
         }
@@ -42,7 +53,11 @@ impl FileTool {
         }
     }
 
-    pub(super) fn definition(self) -> ToolDefinition {
+    pub(super) fn definition(
+        self,
+        scope: Permissions,
+        approve_file_writes: bool,
+    ) -> ToolDefinition {
         let path =
             json!({"type": "string", "description": "Path relative to the working directory"});
         let pattern = json!({"type": "string"});
@@ -72,7 +87,13 @@ impl FileTool {
                 &["pattern"],
             ),
             Self::Write => (
-                "Create or replace a text file.",
+                if scope == Permissions::ReadOnly {
+                    "Create or replace a text file with approval."
+                } else if approve_file_writes {
+                    "Create or replace a text file. A write outside the workspace requires separate approval."
+                } else {
+                    "Create or replace a text file."
+                },
                 json!({"path":path,"content":text}),
                 &["path", "content"],
             ),
@@ -99,8 +120,75 @@ impl FileTool {
         )
     }
 
-    pub(super) async fn call(self, files: Arc<WorkspaceFiles>, args: Value) -> ToolResult {
-        match tokio::task::spawn_blocking(move || self.execute(&files, args)).await {
+    pub(super) async fn call(
+        self,
+        files: Arc<WorkspaceFiles>,
+        args: Value,
+        approval: Option<&ToolApproval<'_>>,
+        cancellation: &CancellationToken,
+    ) -> ToolResult {
+        let ask = approval.is_some();
+        let worker_files = files.clone();
+        let action = tokio::task::spawn_blocking(move || -> Result<FileAction> {
+            let files = worker_files;
+            if ask && matches!(self, Self::Write) {
+                let path = files.path(string(&args, "path")?);
+                if let Some(target) = files.prepare_approved_write(&path)? {
+                    let content = string(&args, "content")?.to_owned();
+                    return Ok(FileAction::NeedsApproval(target, content));
+                }
+            }
+            self.execute(&files, args).map(FileAction::Complete)
+        })
+        .await;
+        let (target, content) = match action {
+            Ok(Ok(FileAction::Complete(text))) => return ToolResult::success(text),
+            Ok(Ok(FileAction::NeedsApproval(target, content))) => (target, content),
+            Ok(Err(error)) => return ToolResult::error(format!("{error:#}")),
+            Err(_) => return ToolResult::error("File tool stopped unexpectedly."),
+        };
+        let Some(approval) = approval else {
+            return ToolResult::error("External write refused: approval unavailable.");
+        };
+        let path = target.path();
+        let (operation, action) = match target.existing_bytes() {
+            Some(existing_bytes) => (
+                "覆盖文件",
+                ReviewAction::ExternalFileReplace {
+                    path,
+                    content: &content,
+                    existing_bytes,
+                },
+            ),
+            None => (
+                "创建文件",
+                ReviewAction::ExternalFileCreate {
+                    path,
+                    content: &content,
+                },
+            ),
+        };
+        let summary = format!("{operation}\n{path:?}");
+        if let Err(error) = approval
+            .authorize(
+                self.name(),
+                files.root(),
+                action,
+                None,
+                summary,
+                cancellation,
+            )
+            .await
+        {
+            return error;
+        }
+        let cancellation = cancellation.clone();
+        match tokio::task::spawn_blocking(move || {
+            ensure!(!cancellation.is_cancelled(), "Tool call cancelled.");
+            Ok(target.write(content.as_bytes())?)
+        })
+        .await
+        {
             Ok(Ok(text)) => ToolResult::success(text),
             Ok(Err(error)) => ToolResult::error(format!("{error:#}")),
             Err(_) => ToolResult::error("File tool stopped unexpectedly."),

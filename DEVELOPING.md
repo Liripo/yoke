@@ -7,11 +7,20 @@
 | 场景 | 命令 |
 | --- | --- |
 | 启动 TUI 热更新 | `cargo cli` |
-| 启动 macOS / Windows 桌面热更新 | `cargo gui` |
+| 启动桌面热更新 | `cargo gui` |
 
 在 TUI 热更新模式下，保存 `ui/App.tsx` 后，NSH 会更新当前终端界面。构建错误会显示在终端中，修正后再次保存即可。
 
-在桌面热更新模式下，保存 `ui/desktop/` 中的 TSX 后，NSH 会更新当前窗口。
+桌面版使用 GPUI Kit 托管 NSH 的 GPUI 后端。在桌面热更新模式下，保存 `ui/desktop/` 中的 TSX 后，NSH 会更新当前窗口。首次构建时，Cargo 从 GitHub 获取锁定版本的 NSH 源码。
+
+桌面组件从仓库内的 `ui/desktop/shadcn/` 编译，源码对应 shadcn-nsh `v0.12.0`。独立的 NSH 项目可通过 `nsh add github:aningdev/shadcn-nsh` 安装 TSX 模块。
+
+Linux 桌面版需要 Vulkan 驱动和 Wayland 或 X11。以下命令安装 Ubuntu 上的构建依赖。
+
+```sh
+sudo apt-get install clang libclang-dev pkg-config libfontconfig-dev libfreetype-dev \
+  libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev libvulkan1
+```
 
 开发服务器监听本机回环地址，随 TUI 或桌面窗口退出。修改 Rust 代码后，重新运行启动命令。
 
@@ -23,7 +32,7 @@
 | 检查默认构建 | `cargo check` |
 | 运行 Rust 测试 | `cargo test` |
 | 构建 CLI/TUI 调试版 | `cargo build --bin yoke` |
-| 构建 macOS / Windows 桌面调试版 | `cargo build --locked --features gui --bin yoke-desktop` |
+| 构建桌面调试版 | `cargo build --features gui --bin yoke-desktop` |
 
 改动 CLI 行为或 TUI 交互后，按 [验证指南](AGENTS.md#验证改动) 运行对应的回归用例。
 
@@ -64,7 +73,7 @@ cargo build --locked --release --features gui --bin yoke-desktop
 pwsh scripts/package-windows.ps1 -Variant gui -Binary target/release/yoke-desktop.exe
 ```
 
-PR 会在 macOS arm64 和 Windows x64 上检查、测试并构建 CLI/TUI 和 GUI，在 Ubuntu 22.04 x86_64 上构建并测试 CLI/TUI。macOS 和 Linux 会验证 Responses 工具调用及 TUI 审批。Windows 还会检查桌面热更新构建和程序入口。
+PR 会在 macOS arm64 和 Windows x64 上检查、测试并构建 CLI/TUI 和 GUI，在 Ubuntu 22.04 x86_64 上构建并测试 CLI/TUI。Ubuntu 24.04 检查桌面版的内置界面和热更新构建。macOS 和 Linux 会验证 Responses 工具调用及 TUI 审批。Windows 还会检查桌面热更新构建和程序入口。
 
 在包含 [工作流](.github/workflows/ci.yml) 的提交上创建版本标签，再推送该标签。
 

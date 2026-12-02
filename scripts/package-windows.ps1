@@ -31,6 +31,16 @@ try {
 
 $asset = "yoke-$Variant-$version-x86_64-pc-windows-msvc.zip"
 if ($Variant -eq 'gui') { $asset = "yoke-desktop-$version-x86_64-pc-windows-msvc.zip" }
+$repo = Split-Path -Parent $PSScriptRoot
+$notices = @{
+    LICENSE = (Join-Path $repo 'LICENSE')
+    'THIRD-PARTY-NOTICES' = (Join-Path $repo 'THIRD-PARTY-NOTICES')
+}
+if ($Variant -eq 'gui') {
+    foreach ($file in @('LICENSE', 'LICENSE-APACHE', 'NOTICE')) {
+        $notices["licenses/shadcn-nsh/$file"] = Join-Path $repo "ui/desktop/shadcn/$file"
+    }
+}
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("yoke-package-$([guid]::NewGuid()).zip")
 try {
     $archive = [IO.Compression.ZipFile]::Open($stage, [IO.Compression.ZipArchiveMode]::Create)
@@ -38,6 +48,11 @@ try {
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $archive, $binaryPath, "$program.exe", [IO.Compression.CompressionLevel]::Optimal
         ) | Out-Null
+        foreach ($notice in $notices.GetEnumerator()) {
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $archive, $notice.Value, $notice.Key, [IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
     } finally {
         $archive.Dispose()
     }

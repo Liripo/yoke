@@ -1,0 +1,20 @@
+OpenAI Codex (macOS Seatbelt profile and shell command classification)
+Copyright 2025 OpenAI
+License: Apache-2.0
+Source: https://github.com/openai/codex
+
+Yoke's src/permissions/seatbelt.sbpl adapts the system allowances in Codex's
+seatbelt_read_only_platform_defaults.sbpl. Yoke's src/permissions/shell_safety.rs
+adapts the POSIX command classification in Codex's shell-command crate.
+The Apache license text is in
+ui/desktop/shadcn/LICENSE-APACHE in the source tree, LICENSE-APACHE in the
+macOS CLI archive, and licenses/shadcn-nsh/LICENSE-APACHE in the desktop app's
+resources.
+
+shadcn-nsh (desktop UI)
+The license texts and attributions are in ui/desktop/shadcn in the source
+tree and licenses/shadcn-nsh in desktop packages.
+
+option-ext 0.2.0
+License: MPL-2.0
+Source: https://crates.io/api/v1/crates/option-ext/0.2.0/download

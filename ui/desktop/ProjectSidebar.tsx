@@ -1,13 +1,12 @@
 import { computed, List, platform, View, Text } from "nsh";
 import type { ViewStyle } from "nsh";
-import { Menu, MenuItem, MenuSeparator } from "nsh/base";
 import type { Conversation } from "yoke/native";
 
 import { colors, motion } from "./shadcn/theme";
-import { Button, buttonLook, IconButton } from "./shadcn/ui/button";
+import { Button, IconButton } from "./shadcn/ui/button";
 import { ChevronDown, ChevronRight, Copy, Ellipsis, Folder, FolderOpen, Icon } from "./shadcn/ui/lib/icons";
 import type { IconNode } from "./shadcn/ui/lib/icons";
-import { popInStyles, popupSurface } from "./shadcn/ui/lib/popup";
+import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "./shadcn/ui/menu";
 
 export type Projects = Awaited<ReturnType<Conversation["listProjects"]>>;
 export type ArchivedProject = Projects["archived"][number];
@@ -27,23 +26,19 @@ const archiveIcon: IconNode = [
   ["path", { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4" }],
 ];
 
-const sidebarButton: ViewStyle = { minWidth: 0, height: 32, justifyContent: "flex-start" };
+const sidebarButton: ViewStyle = { minWidth: 0, height: 36, justifyContent: "flex-start" };
 
 function ProjectMenuItem(props: { testID: string; icon: IconNode; label: string; onSelect: () => void }) {
-  const look = buttonLook("ghost", { size: "sm" });
   return (
     <MenuItem
       testID={props.testID}
       accessibilityLabel={props.label}
       onSelect={() => props.onSelect()}
-      style={[look.style, sidebarButton]}
-      hoverStyle={look.hoverStyle}
-      activeStyle={look.activeStyle}
-      focusStyle={look.hoverStyle}
-      focusVisibleStyle={look.focusVisibleStyle}
     >
-      <Icon icon={props.icon} size={15} tint="muted-foreground" />
-      <Text class="text-sm text-foreground">{props.label}</Text>
+      <View class="flex-row items-center gap-2">
+        <Icon icon={props.icon} size={15} tint="muted-foreground" />
+        <Text class="text-sm text-foreground">{props.label}</Text>
+      </View>
     </MenuItem>
   );
 }
@@ -56,19 +51,12 @@ function ProjectMenu(props: {
   onOpenChange: (open: boolean) => void;
   onAction: (action: ProjectAction) => void;
 }) {
-  const enter = computed(() => popInStyles("right"));
   return (
     <Menu
       open={props.open && !props.disabled}
-      placement="right"
-      align="start"
-      offset={5}
-      margin={8}
-      popupStyle={{ ...popupSurface(), ...enter().style, minWidth: 158 }}
-      popupStartingStyle={enter().starting}
-      popupEndingStyle={enter().starting}
       onOpenChange={({ open }) => props.onOpenChange(open)}
-      trigger={
+    >
+      <MenuTrigger>
         <IconButton
           testID={`project-menu-${props.path}`}
           accessibilityLabel={`${props.name}的项目操作`}
@@ -84,27 +72,32 @@ function ProjectMenu(props: {
             <Icon icon={Ellipsis} size={16} tint="muted-foreground" />
           </View>
         </IconButton>
-      }
-    >
-      <ProjectMenuItem
-        testID={`project-open-folder-${props.path}`}
-        label={platform.os === "windows" ? "在资源管理器中打开" : "在 Finder 中显示"}
-        icon={FolderOpen}
-        onSelect={() => props.onAction("open-folder")}
-      />
-      <ProjectMenuItem
-        testID={`project-copy-path-${props.path}`}
-        label="复制路径"
-        icon={Copy}
-        onSelect={() => props.onAction("copy-path")}
-      />
-      <MenuSeparator class="my-1 h-px" style={{ backgroundColor: colors.line }} />
-      <ProjectMenuItem
-        testID={`archive-project-${props.path}`}
-        label="归档项目"
-        icon={archiveIcon}
-        onSelect={() => props.onAction("archive")}
-      />
+      </MenuTrigger>
+      <MenuContent placement="right" offset={5} margin={8} popupStyle={{ minWidth: 158 }}>
+        <ProjectMenuItem
+          testID={`project-open-folder-${props.path}`}
+          label={
+            platform.os === "macos" ? "在 Finder 中显示"
+              : platform.os === "windows" ? "在资源管理器中打开"
+                : "打开项目文件夹"
+          }
+          icon={FolderOpen}
+          onSelect={() => props.onAction("open-folder")}
+        />
+        <ProjectMenuItem
+          testID={`project-copy-path-${props.path}`}
+          label="复制路径"
+          icon={Copy}
+          onSelect={() => props.onAction("copy-path")}
+        />
+        <MenuSeparator />
+        <ProjectMenuItem
+          testID={`archive-project-${props.path}`}
+          label="归档项目"
+          icon={archiveIcon}
+          onSelect={() => props.onAction("archive")}
+        />
+      </MenuContent>
     </Menu>
   );
 }
@@ -128,10 +121,12 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
   const rows = computed(() => {
     const result: SidebarRow[] = [];
     const activePaths = new Set(props.projects.map(({ path }) => path));
+    const visibleSessions = new Set<string>();
     for (const project of props.projects) {
       result.push({ kind: "project", key: `project-${project.path}`, project });
       if (props.expanded && project.path === props.selectedPath) {
         for (const session of props.sessions) {
+          visibleSessions.add(session.id);
           result.push({ kind: "chat", key: `session-${session.id}`, project, session, recent: false });
         }
       }
@@ -146,6 +141,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
     const earlierChats: RecentSession[] = [];
     for (const entry of props.recent) {
       if (!activePaths.has(entry.project.path)) continue;
+      if (entry.project.path === props.selectedPath && visibleSessions.has(entry.id)) continue;
       const time = entry.updatedAtMs ?? 0;
       const chats = time >= today.getTime() ? todayChats : time >= yesterday.getTime() ? yesterdayChats : earlierChats;
       chats.push(entry);
@@ -178,7 +174,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       contentClass="px-3 pb-3"
       each={rows()}
       keyExtractor={({ key }) => key}
-      estimatedItemSize={34}
+      estimatedItemSize={36}
     >
       {(item) => {
         const projectRow = () => {
@@ -197,15 +193,14 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
         const expanded = () => projectSelected() && props.expanded;
         const chatSelected = () => {
           const row = chatRow();
-          if (!row || props.activeId !== row.session.id || props.selectedPath !== row.project.path) return false;
-          return !row.recent || !props.expanded || !props.sessions.some(({ id }) => id === row.session.id);
+          return row !== undefined && props.activeId === row.session.id && props.selectedPath === row.project.path;
         };
         return (
           <View>
             <If when={projectRow()}>
               {(entry) => (
                 <View
-                  class="group/project h-8 flex-row items-center gap-1"
+                  class="group/project h-9 flex-row items-center gap-1"
                 >
                   <Button
                     testID={`project-${entry().path}`}
@@ -222,7 +217,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
                   >
                     <View class="min-w-0 flex-1 flex-row items-center gap-2">
                       <Icon icon={expanded() ? FolderOpen : Folder} size={15} tint={projectSelected() ? "foreground" : "muted-foreground"} />
-                      <Text class={`min-w-0 flex-1 truncate text-sm ${projectSelected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{entry().name}</Text>
+                      <Text class={`min-w-0 flex-1 truncate text-base ${projectSelected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{entry().name}</Text>
                       <Icon icon={expanded() ? ChevronDown : ChevronRight} size={12} tint="muted-foreground" />
                     </View>
                   </Button>
@@ -249,13 +244,13 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
                     style={[
                       sidebarButton,
                       { borderWidth: 0, paddingLeft: row().recent ? 8 : 31 },
-                      chatSelected() ? { backgroundColor: colors.accent, backgroundImage: "none", boxShadow: "none" } : null,
+                      chatSelected() ? { backgroundColor: colors.card, backgroundImage: "none", boxShadow: "none" } : null,
                     ]}
                     disabled={props.disabled}
                     selected={chatSelected()}
                     onPress={() => props.onOpenChat(row().project.path, row().session.id)}
                   >
-                    <Text class={`min-w-0 flex-1 truncate text-sm ${chatSelected() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>
+                    <Text class={`min-w-0 flex-1 truncate text-base ${chatSelected() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>
                       {row().session.title}
                     </Text>
                   </Button>
@@ -265,7 +260,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             <If when={heading()}>
               {(row) => (
                 <View class={row().key === "recent-heading" ? "h-9 justify-end px-1 pb-2" : "px-2 pb-1 pt-2"}>
-                  <Text testID={row().key} role="header" class="text-xs font-semibold text-muted-foreground">{row().label}</Text>
+                  <Text testID={row().key} role="header" class="text-sm font-semibold text-muted-foreground">{row().label}</Text>
                 </View>
               )}
             </If>

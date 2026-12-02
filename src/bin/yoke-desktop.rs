@@ -1,6 +1,9 @@
 #[path = "../gui.rs"]
 mod gui;
-#[cfg(all(any(target_os = "macos", windows), feature = "gui-dev"))]
+#[cfg(all(
+    any(target_os = "macos", target_os = "linux", windows),
+    feature = "gui-dev"
+))]
 #[path = "../ui_dev.rs"]
 mod ui_dev;
 

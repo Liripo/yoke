@@ -6,13 +6,15 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use crate::permissions::CommandRule;
 use anyhow::{Context, Result, ensure};
 use nsh_core::prelude::JsObject;
-use toml_edit::{Array, DocumentMut, Item, Table, TableLike, Value};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{
-    FileConfig, api_key_env_reference, config_parse_error, config_path, parse_file_config,
-    parse_provider_base_url, read_config, read_config_source, read_env,
+    FileConfig, api_key_env_reference, command_rules_path, config_parse_error, config_path,
+    parse_command_rules, parse_file_config, parse_provider_base_url, read_config,
+    read_config_source, read_env,
 };
 
 static CONFIG_REVISION: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +105,66 @@ pub(crate) fn save_default_model(provider: &str, model: &str) -> Result<Provider
     update_config(&path, read_env("OPENAI_MODEL")?, |doc| {
         edit_default_model(doc, provider, model)
     })
+}
+
+pub(crate) fn save_project_trust(directory: &Path) -> Result<()> {
+    let path = config_path().context("cannot locate ~/.yoke/config.toml")?;
+    let directory = directory.to_str().context("目录路径必须为有效的 UTF-8。")?;
+    update_config(&path, None, |doc| {
+        let project = project_table(doc, directory)?;
+        ensure!(
+            project.get("trust_level").and_then(Item::as_str) != Some("untrusted"),
+            "此目录已标记为不受信任。"
+        );
+        set_string(project, "trust_level", "trusted");
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(crate) fn save_command_rule(rule: &CommandRule) -> Result<()> {
+    let path = command_rules_path().context("cannot locate ~/.yoke/rules/commands.toml")?;
+    update_toml(&path, parse_command_rules, |doc| {
+        let rules = doc
+            .entry("command_approvals")
+            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut()
+            .context("command_approvals 必须为 TOML 表的数组。")?;
+        let exists = rules.iter().any(|existing| {
+            existing.get("scope").and_then(Item::as_str) == Some(rule.scope.name())
+                && existing
+                    .get("prefix")
+                    .and_then(Item::as_array)
+                    .is_some_and(|prefix| {
+                        prefix
+                            .iter()
+                            .map(Value::as_str)
+                            .eq(rule.prefix.iter().map(|word| Some(word.as_str())))
+                    })
+        });
+        if !exists {
+            let mut item = Table::new();
+            set_string(&mut item, "scope", rule.scope.name());
+            let prefix: Array = rule.prefix.iter().map(String::as_str).collect();
+            set_value(&mut item, "prefix", Value::Array(prefix));
+            rules.push(item);
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn project_table<'a>(doc: &'a mut DocumentMut, directory: &str) -> Result<&'a mut dyn TableLike> {
+    let projects = doc
+        .entry("projects")
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("projects 必须为 TOML 表。")?;
+    projects
+        .entry(directory)
+        .or_insert(Item::Table(Table::new()))
+        .as_table_like_mut()
+        .context("项目配置必须为 TOML 表。")
 }
 
 fn edit_provider(
@@ -236,6 +298,16 @@ fn update_config(
     environment_model: Option<String>,
     edit: impl FnOnce(&mut DocumentMut) -> Result<()>,
 ) -> Result<ProviderSettings> {
+    let config = update_toml(path, parse_file_config, edit)?;
+    CONFIG_REVISION.fetch_add(1, Ordering::AcqRel);
+    Ok(ProviderSettings::from_config(config, environment_model))
+}
+
+fn update_toml<T>(
+    path: &Path,
+    parse: impl FnOnce(&Path, &str) -> Result<T>,
+    edit: impl FnOnce(&mut DocumentMut) -> Result<()>,
+) -> Result<T> {
     let path = resolve_write_path(path)?;
     let parent = path.parent().context("找不到 Yoke 配置目录。")?;
     fs::create_dir_all(parent).context("创建 Yoke 配置目录失败。")?;
@@ -262,15 +334,14 @@ fn update_config(
         .map_err(|error| config_parse_error(&path, &source, error.span()))?;
     edit(&mut doc)?;
     let updated = doc.to_string();
-    let config = parse_file_config(&path, &updated)?;
+    let config = parse(&path, &updated)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(updated.as_bytes())?;
     temporary.as_file().sync_all()?;
     temporary
         .persist(&path)
         .context("保存 Yoke 配置文件失败。")?;
-    CONFIG_REVISION.fetch_add(1, Ordering::AcqRel);
-    Ok(ProviderSettings::from_config(config, environment_model))
+    Ok(config)
 }
 
 fn resolve_write_path(path: &Path) -> Result<PathBuf> {

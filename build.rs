@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(feature = "gui", not(feature = "gui-dev")))]
     if matches!(
         env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        Ok("macos" | "windows")
+        Ok("macos" | "linux" | "windows")
     ) {
         bundle_gui(&output)?;
     }

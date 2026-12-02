@@ -18,6 +18,7 @@ use uuid::Uuid;
 
 use crate::agent::ToolActivity;
 
+use super::usage::{TurnUsage, UsageDay};
 use super::{ContextUsage, Project};
 
 #[derive(JsObject)]
@@ -51,7 +52,8 @@ pub struct ArchivedProject {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, JsObject)]
 pub struct Exchange {
     pub prompt: String,
-    pub reply: String,
+    #[prop(skip_none)]
+    pub reply: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
     pub reasoning: Option<String>,
@@ -60,6 +62,9 @@ pub struct Exchange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
     pub context: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[prop(skip_none)]
+    pub usage: Option<TurnUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
     pub completed_at_ms: Option<u64>,
@@ -95,10 +100,14 @@ struct Identity {
 #[derive(Default, Deserialize, Serialize)]
 struct TurnMeta {
     context: Option<ContextUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<TurnUsage>,
     completed_at_ms: Option<u64>,
     order: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tools: Vec<ToolActivity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning: Option<String>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -210,6 +219,37 @@ impl<'a> SessionStore<'a> {
             })
             .take(10)
             .collect())
+    }
+
+    pub(super) fn usage_by_day(&self, boundaries: &[u64]) -> Result<Vec<UsageDay>> {
+        ensure!(
+            (2..=31).contains(&boundaries.len())
+                && boundaries.windows(2).all(|pair| pair[0] < pair[1]),
+            "用量日期范围无效。"
+        );
+        let mut days = boundaries[..boundaries.len() - 1]
+            .iter()
+            .map(|&start_ms| UsageDay {
+                start_ms,
+                ..UsageDay::default()
+            })
+            .collect::<Vec<_>>();
+        let _lock = self.lock()?;
+        for session in self.sessions()? {
+            let store = DirStore::open(self.root.join(session.id))?;
+            let conversation = rig_memory::load(&store, LOG)?;
+            for (_, turn) in read_turns(&conversation) {
+                if let Some(timestamp) = turn.completed_at_ms
+                    && let Some(day) = boundaries
+                        .partition_point(|start| *start <= timestamp)
+                        .checked_sub(1)
+                        .and_then(|index| days.get_mut(index))
+                {
+                    day.record(turn.usage);
+                }
+            }
+        }
+        Ok(days)
     }
 
     pub(super) fn register_project(&self, adding: bool) -> Result<()> {
@@ -356,6 +396,19 @@ impl<'a> SessionStore<'a> {
                 .filter_map(UserContent::as_text)
                 .collect::<Vec<_>>()
                 .join("\n");
+            // Interrupted turns have their metadata on the user message.
+            if let Some(meta) = turn_meta.get(&entry.id) {
+                messages.push(Exchange {
+                    prompt,
+                    reply: None,
+                    reasoning: meta.reasoning.clone(),
+                    tools: meta.tools.clone(),
+                    context: None,
+                    usage: None,
+                    completed_at_ms: None,
+                });
+                continue;
+            }
             let answer = entries.next().context("已保存的会话缺少回复。")?;
             let Message::Assistant(reply) = answer.message else {
                 bail!("读取已保存的回复失败。");
@@ -372,10 +425,11 @@ impl<'a> SessionStore<'a> {
             let meta = turn_meta.get(&answer.id);
             messages.push(Exchange {
                 prompt,
-                reply: reply.text(),
+                reply: Some(reply.text()),
                 reasoning: (!reasoning.is_empty()).then_some(reasoning),
                 tools: meta.map(|meta| meta.tools.clone()).unwrap_or_default(),
                 context: meta.and_then(|meta| meta.context),
+                usage: meta.and_then(|meta| meta.usage),
                 completed_at_ms: meta.and_then(|meta| meta.completed_at_ms),
             });
         }
@@ -390,10 +444,7 @@ impl<'a> SessionStore<'a> {
     }
 
     pub(super) fn save(&self, transcript: &mut Transcript) -> Result<String> {
-        let first = transcript
-            .messages
-            .first()
-            .context("会话中没有已完成的消息。")?;
+        let first = transcript.messages.first().context("会话中没有消息。")?;
         let _lock = self.lock()?;
         let projects = self.projects()?;
         let generation = transcript.check_generation(projects.record(self.workspace))?;
@@ -433,20 +484,33 @@ impl<'a> SessionStore<'a> {
                 (id, store, conversation)
             }
         };
-        let existing = conversation.messages().len() / 2;
+        let existing = conversation
+            .entries()
+            .filter(|entry| matches!(entry.message, Message::User { .. }))
+            .count();
         for exchange in transcript.messages.iter().skip(existing) {
-            let mut content = Vec::new();
-            if let Some(reasoning) = &exchange.reasoning {
-                content.push(AssistantContent::reasoning(reasoning.clone()));
-            }
-            content.push(AssistantContent::text(exchange.reply.clone()));
-            conversation.push(Message::user(&exchange.prompt));
-            let id = conversation.push(Message::Assistant(AssistantMessage::new(content)));
+            let user = conversation.push(Message::user(&exchange.prompt));
+            let id = if let Some(reply) = &exchange.reply {
+                let mut content = Vec::new();
+                if let Some(reasoning) = &exchange.reasoning {
+                    content.push(AssistantContent::reasoning(reasoning.clone()));
+                }
+                content.push(AssistantContent::text(reply.clone()));
+                conversation.push(Message::Assistant(AssistantMessage::new(content)))
+            } else {
+                user
+            };
             let meta = TurnMeta {
                 context: exchange.context.clone(),
+                usage: exchange.usage,
                 completed_at_ms: exchange.completed_at_ms,
                 order,
                 tools: exchange.tools.clone(),
+                reasoning: if exchange.reply.is_none() {
+                    exchange.reasoning.clone()
+                } else {
+                    None
+                },
             };
             conversation.add_aside(
                 Aside::new(TURN, Author::rig(), serde_json::to_value(meta)?).after(Some(id)),
@@ -670,12 +734,73 @@ mod tests {
     fn exchange(prompt: &str, reply: &str) -> Exchange {
         Exchange {
             prompt: prompt.into(),
-            reply: reply.into(),
+            reply: Some(reply.into()),
             reasoning: None,
             tools: Vec::new(),
             context: None,
+            usage: None,
             completed_at_ms: None,
         }
+    }
+
+    #[test]
+    fn usage_counts_saved_turns_across_projects_without_inventing_tokens() {
+        let scratch = Scratch::new();
+        let first = scratch.store(b"/first");
+        let second = scratch.store(b"/second");
+        let measured = Exchange {
+            completed_at_ms: Some(2_000),
+            usage: Some(TurnUsage {
+                input_tokens: Some(12),
+                output_tokens: Some(7),
+                cached_input_tokens: Some(4),
+                ..TurnUsage::default()
+            }),
+            ..exchange("New message", "Measured reply")
+        };
+        let session = first
+            .save(&mut Transcript {
+                messages: vec![
+                    Exchange {
+                        completed_at_ms: Some(1_000),
+                        ..exchange("Old message", "Legacy reply")
+                    },
+                    measured.clone(),
+                ],
+                ..Transcript::default()
+            })
+            .unwrap();
+        second
+            .save(&mut Transcript {
+                messages: vec![Exchange {
+                    completed_at_ms: Some(2_500),
+                    usage: Some(TurnUsage {
+                        output_tokens: Some(3),
+                        reasoning_tokens: Some(2),
+                        ..TurnUsage::default()
+                    }),
+                    ..exchange("Other project", "Partially measured reply")
+                }],
+                ..Transcript::default()
+            })
+            .unwrap();
+        assert_eq!(first.load(&session).unwrap().messages[1], measured);
+        let days = first.usage_by_day(&[1_000, 2_000, 3_000]).unwrap();
+        assert_eq!(days[0].turns, 1);
+        assert_eq!(days[0].metered_turns, 0);
+        assert_eq!(days[0].usage, TurnUsage::default());
+        assert_eq!(days[1].turns, 2);
+        assert_eq!(days[1].metered_turns, 1);
+        assert_eq!(
+            days[1].usage,
+            TurnUsage {
+                input_tokens: Some(12),
+                output_tokens: Some(10),
+                cached_input_tokens: Some(4),
+                reasoning_tokens: Some(2),
+            }
+        );
+        assert_eq!(first.usage_by_day(&[1_000, 2_000]).unwrap()[0].turns, 1);
     }
 
     #[test]
@@ -1013,7 +1138,7 @@ mod tests {
                 let transcript = store.load(&session.id).unwrap();
                 assert_eq!(transcript.messages.len(), 2);
                 assert_eq!(transcript.messages[0], first);
-                transcript.messages[1].reply.clone()
+                transcript.messages[1].reply.clone().unwrap()
             })
             .collect();
         replies.sort();

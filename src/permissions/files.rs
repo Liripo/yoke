@@ -1,15 +1,15 @@
 use std::{
     ffi::{OsStr, OsString},
-    fs,
     io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
 };
 
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
-    fs::{Dir, OpenOptions},
+    fs::{Dir, Metadata, OpenOptions},
 };
 use rig_tools::{
     MAX_FILE_BYTES, MAX_FILES,
@@ -24,6 +24,78 @@ pub(super) struct WorkspaceFiles {
     root: PathBuf,
     directory: Option<Dir>,
     scope: Permissions,
+}
+
+pub(super) struct ApprovedWrite {
+    path: PathBuf,
+    directory: Dir,
+    target: WriteTarget,
+}
+
+#[derive(PartialEq, Eq)]
+enum WriteTarget {
+    Create,
+    Replace(FileRevision),
+}
+
+impl WriteTarget {
+    fn observe(directory: &Dir, name: &OsStr) -> io::Result<Self> {
+        match writable_metadata(directory, name)? {
+            Some(metadata) => Ok(Self::Replace(FileRevision::from_metadata(&metadata)?)),
+            None => Ok(Self::Create),
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct FileRevision {
+    identity: (u64, u64),
+    size: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+impl FileRevision {
+    fn from_metadata(metadata: &Metadata) -> io::Result<Self> {
+        Ok(Self {
+            identity: (metadata.dev(), metadata.ino()),
+            size: metadata.len(),
+            modified: metadata.modified()?.into_std(),
+            #[cfg(unix)]
+            changed: (
+                cap_std::fs::MetadataExt::ctime(metadata),
+                cap_std::fs::MetadataExt::ctime_nsec(metadata),
+            ),
+        })
+    }
+}
+
+impl ApprovedWrite {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn existing_bytes(&self) -> Option<u64> {
+        match &self.target {
+            WriteTarget::Create => None,
+            WriteTarget::Replace(file) => Some(file.size),
+        }
+    }
+
+    pub(super) fn write(self, bytes: &[u8]) -> io::Result<String> {
+        let parent = self.path.parent().expect("approved file has a parent");
+        let current = open_external_directory(parent)?.dir_metadata()?;
+        let original = self.directory.dir_metadata()?;
+        if (original.dev(), original.ino()) != (current.dev(), current.ino()) {
+            return Err(denied(
+                "The approved directory changed. Request approval again.",
+            ));
+        }
+        let name = self.path.file_name().expect("approved file has a name");
+        write_at(&self.directory, name, bytes, Some(&self.target))?;
+        Ok(format!("Wrote {}", self.path.display()))
+    }
 }
 
 impl WorkspaceFiles {
@@ -44,6 +116,47 @@ impl WorkspaceFiles {
 
     pub(super) fn path(&self, path: &str) -> PathBuf {
         self.root.join(crate::config::expand_home(Path::new(path)))
+    }
+
+    pub(super) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn scope(&self) -> Permissions {
+        self.scope
+    }
+
+    pub(super) fn prepare_approved_write(&self, path: &Path) -> io::Result<Option<ApprovedWrite>> {
+        if self.scope == Permissions::WorkspaceWrite && self.relative(path, true).is_ok() {
+            return Ok(None);
+        }
+        for component in path.components() {
+            if let Component::Normal(name) = component {
+                check_external_name(name)?;
+            }
+        }
+        let Some(name) = path.file_name() else {
+            return Ok(None);
+        };
+        let parent = path
+            .parent()
+            .ok_or_else(|| denied("Expected a parent directory."))?;
+        let parent = parent.canonicalize()?;
+        for component in parent.components() {
+            if let Component::Normal(name) = component {
+                check_external_name(name)?;
+            }
+        }
+        if self.scope == Permissions::WorkspaceWrite && parent.starts_with(&self.root) {
+            return Ok(None);
+        }
+        let directory = open_external_directory(&parent)?;
+        let target = WriteTarget::observe(&directory, name)?;
+        Ok(Some(ApprovedWrite {
+            path: parent.join(name),
+            directory,
+            target,
+        }))
     }
 
     fn relative<'a>(&self, path: &'a Path, write: bool) -> io::Result<&'a Path> {
@@ -151,6 +264,33 @@ fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
 
+fn check_external_name(name: &OsStr) -> io::Result<()> {
+    if !valid_name(name) || is_metadata(name) {
+        return Err(denied("Path is protected by workspace permissions."));
+    }
+    Ok(())
+}
+
+fn open_external_directory(path: &Path) -> io::Result<Dir> {
+    let anchor: PathBuf = path
+        .components()
+        .take_while(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+        .collect();
+    let mut directory = Dir::open_ambient_dir(&anchor, ambient_authority())?;
+    for part in path
+        .strip_prefix(&anchor)
+        .expect("absolute directory has an anchor")
+        .components()
+    {
+        let Component::Normal(name) = part else {
+            return Err(denied("Expected a resolved directory."));
+        };
+        check_external_name(name)?;
+        directory = directory.open_dir_nofollow(name)?;
+    }
+    Ok(directory)
+}
+
 fn valid_name(name: &OsStr) -> bool {
     #[cfg(windows)]
     {
@@ -164,24 +304,13 @@ fn valid_name(name: &OsStr) -> bool {
     }
 }
 
-pub(super) fn is_metadata(name: &OsStr) -> bool {
-    [".git", ".agents", ".codex", ".yoke"]
+pub(super) const PROTECTED_METADATA_NAMES: &[&str] =
+    &[".git", ".agents", ".codex", ".aws", ".yoke"];
+
+fn is_metadata(name: &OsStr) -> bool {
+    PROTECTED_METADATA_NAMES
         .iter()
         .any(|protected| name.eq_ignore_ascii_case(OsStr::new(protected)))
-}
-
-pub(super) fn hard_linked(path: &Path, metadata: &fs::Metadata) -> io::Result<bool> {
-    #[cfg(unix)]
-    {
-        let _ = path;
-        Ok(metadata.nlink() > 1)
-    }
-    #[cfg(windows)]
-    {
-        let _ = metadata;
-        let file = fs::File::open(path)?;
-        Ok(cap_std::fs::Metadata::from_file(&file)?.nlink() > 1)
-    }
 }
 
 fn regular(metadata: &cap_std::fs::Metadata) -> io::Result<()> {
@@ -255,44 +384,7 @@ impl Workspace for WorkspaceFiles {
             return Err(denied("This session is read-only."));
         }
         let (parent, name) = self.parent(path, true)?;
-        let permissions = match parent.symlink_metadata(name) {
-            Ok(metadata) => {
-                regular(&metadata)?;
-                if metadata.permissions().readonly() {
-                    return Err(denied("File is read-only."));
-                }
-                Some(metadata.permissions())
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let temp_name = format!(
-            ".yoke-write-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        );
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = parent.open_with(&temp_name, &options)?;
-        let result = (|| {
-            file.write_all(bytes)?;
-            if let Some(permissions) = permissions {
-                file.set_permissions(permissions)?;
-            }
-            drop(file);
-            parent.rename(&temp_name, &parent, name)
-        })();
-        if result.is_err() {
-            let _ = parent.remove_file(&temp_name);
-        }
-        result
+        write_at(&parent, name, bytes, None)
     }
 
     fn remove(&self, _path: &Path) -> io::Result<()> {
@@ -366,4 +458,66 @@ impl Workspace for WorkspaceFiles {
             "Shell commands require the separately configured launcher.",
         ))
     }
+}
+
+fn writable_metadata(parent: &Dir, name: &OsStr) -> io::Result<Option<Metadata>> {
+    match parent.symlink_metadata(name) {
+        Ok(metadata) => {
+            regular(&metadata)?;
+            if metadata.permissions().readonly() {
+                return Err(denied("File is read-only."));
+            }
+            Ok(Some(metadata))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_at(
+    parent: &Dir,
+    name: &OsStr,
+    bytes: &[u8],
+    approved: Option<&WriteTarget>,
+) -> io::Result<()> {
+    let existing = writable_metadata(parent, name)?;
+    let create_only = matches!(approved, Some(WriteTarget::Create));
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let temp_name = format!(
+        ".yoke-write-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = parent.open_with(&temp_name, &options)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        if let Some(metadata) = existing {
+            file.set_permissions(metadata.permissions())?;
+        }
+        drop(file);
+        if let Some(approved) = approved
+            && &WriteTarget::observe(parent, name)? != approved
+        {
+            return Err(denied(
+                "The target changed during approval. Request approval for the current file.",
+            ));
+        }
+        if create_only {
+            parent.hard_link(&temp_name, parent, name)
+        } else {
+            parent.rename(&temp_name, parent, name)
+        }
+    })();
+    if create_only || result.is_err() {
+        let _ = parent.remove_file(&temp_name);
+    }
+    result
 }
