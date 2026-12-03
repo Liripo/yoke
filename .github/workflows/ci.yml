@@ -9,7 +9,6 @@ permissions:
   contents: read
 
 env:
-  RUSTUP_TOOLCHAIN: '1.99.0'
   CARGO_TERM_COLOR: always
   CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
   CARGO_INCREMENTAL: '0'
@@ -40,7 +39,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+        run: rustc --version
 
       - name: Check formatting
         if: github.event_name == 'pull_request' && matrix.variant == 'cli'
@@ -101,7 +100,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap clang curl tmux
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
 
       - name: Check, test, and verify CLI and TUI
         if: github.event_name == 'pull_request'
@@ -145,12 +144,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev pkg-config libfontconfig-dev libfreetype-dev \
             libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev libvulkan1
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          rustc --version
 
-      - name: Check bundled and hot-reload builds
-        run: |
-          cargo check --locked --features gui --bin yoke-desktop
-          cargo check --locked --features gui-dev --bin yoke-desktop
+      - name: Check desktop build
+        run: cargo check --locked --features gui --bin yoke-desktop
 
   windows:
     name: Windows x64 (${{ matrix.variant }})
@@ -174,7 +171,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust
-        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+        run: rustc --version
 
       - name: Check, test, and build
         if: github.event_name == 'pull_request'
@@ -184,10 +181,6 @@ jobs:
           cargo test --locked ${{ matrix.cargo_flags }}
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --locked --bin ${{ matrix.binary }} ${{ matrix.cargo_flags }}
-
-      - name: Check desktop hot reload
-        if: github.event_name == 'pull_request' && matrix.variant == 'gui'
-        run: cargo check --locked --features gui-dev --bin yoke-desktop
 
       - name: Build release binary
         if: github.event_name == 'push'

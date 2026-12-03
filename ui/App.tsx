@@ -216,7 +216,9 @@ function Composer(props: {
           placeholder="输入消息"
           class="absolute inset-y-0 left-4 right-0 text-foreground"
         />
-        <ComposerBackground class="absolute inset-0" style={{ pointerEvents: "none" }} hasSelection={hasSelection()} />
+        {host.params.composerBackground === true && (
+          <ComposerBackground class="absolute inset-0" style={{ pointerEvents: "none" }} hasSelection={hasSelection()} />
+        )}
       </View>
       <Text class="h-4 text-border">{divider()}</Text>
     </View>

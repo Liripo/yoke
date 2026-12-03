@@ -1,11 +1,5 @@
 #[path = "../gui.rs"]
 mod gui;
-#[cfg(all(
-    any(target_os = "macos", target_os = "linux", windows),
-    feature = "gui-dev"
-))]
-#[path = "../ui_dev.rs"]
-mod ui_dev;
 
 use std::process::ExitCode;
 

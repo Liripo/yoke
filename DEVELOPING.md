@@ -4,30 +4,25 @@
 
 ## 从源码启动
 
-| 场景 | 命令 |
+桌面和终端共用 `nsh.json` 与 Rust 模块 `yoke/native`。
+
+| 界面 | 启动命令 |
 | --- | --- |
-| 启动 TUI 热更新 | `cargo cli` |
-| 启动桌面热更新 | `cargo gui` |
+| 桌面 | `nsh run --target gpui` |
+| 终端 | `nsh run ui/App.tsx --target tui` |
 
-在 TUI 热更新模式下，保存 `ui/App.tsx` 后，NSH 会更新当前终端界面。构建错误会显示在终端中，修正后再次保存即可。
+保存 TSX 会热更新。验证 Windows AppContainer、终端剪贴板或光标时，使用构建出的 Yoke 二进制。
 
-桌面版使用 GPUI Kit 托管 NSH 的 GPUI 后端。在桌面热更新模式下，保存 `ui/desktop/` 中的 TSX 后，NSH 会更新当前窗口。首次构建时，Cargo 从 GitHub 获取锁定版本的 NSH 源码。
-
-桌面组件从仓库内的 `ui/desktop/shadcn/` 编译，源码对应 shadcn-nsh `v0.12.0`。独立的 NSH 项目可通过 `nsh add github:aningdev/shadcn-nsh` 安装 TSX 模块。
-
-Linux 桌面版需要 Vulkan 驱动和 Wayland 或 X11。以下命令安装 Ubuntu 上的构建依赖。
-
-```sh
-sudo apt-get install clang libclang-dev pkg-config libfontconfig-dev libfreetype-dev \
-  libwayland-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libzstd-dev libvulkan1
-```
-
-开发服务器监听本机回环地址，随 TUI 或桌面窗口退出。修改 Rust 代码后，重新运行启动命令。
+桌面组件使用仓库内的 shadcn-nsh `v0.12.0` 源码。
 
 ## 检查和构建
 
+`nsh check` 和 `nsh build` 都会生成编辑器类型。
+
 | 场景 | 命令 |
 | --- | --- |
+| 检查 Rust 和 TSX | `nsh check` |
+| 构建桌面和终端界面 | `nsh build` 和 `nsh build ui/App.tsx` |
 | 检查 Rust 格式 | `cargo fmt --all -- --check` |
 | 检查默认构建 | `cargo check` |
 | 运行 Rust 测试 | `cargo test` |
@@ -38,7 +33,7 @@ sudo apt-get install clang libclang-dev pkg-config libfontconfig-dev libfreetype
 
 ## 本地打包
 
-在仓库根目录运行构建和打包命令。打包脚本从二进制读取版本号，将产物和各自的 `.sha256` 写到 `dist/`。
+打包脚本从二进制读取版本号，将产物和各自的 `.sha256` 写到 `dist/`。
 
 在 macOS 上打包 CLI 和桌面版。
 
@@ -61,8 +56,6 @@ bash scripts/package-cli.sh target/release/yoke
 
 以 `0.1.0` 为例，解压 `yoke-cli-0.1.0-x86_64-unknown-linux-gnu.tar.gz` 后运行 `./yoke`。
 
-## 持续集成与发布
-
 在 Windows x64 上打包 CLI 和桌面版。
 
 ```powershell
@@ -73,7 +66,9 @@ cargo build --locked --release --features gui --bin yoke-desktop
 pwsh scripts/package-windows.ps1 -Variant gui -Binary target/release/yoke-desktop.exe
 ```
 
-PR 会在 macOS arm64 和 Windows x64 上检查、测试并构建 CLI/TUI 和 GUI，在 Ubuntu 22.04 x86_64 上构建并测试 CLI/TUI。Ubuntu 24.04 检查桌面版的内置界面和热更新构建。macOS 和 Linux 会验证 Responses 工具调用及 TUI 审批。Windows 还会检查桌面热更新构建和程序入口。
+## 持续集成与发布
+
+PR 在 macOS arm64 和 Windows x64 上构建并测试 CLI/TUI 和桌面版。Ubuntu 22.04 构建并测试 CLI/TUI，Ubuntu 24.04 检查桌面构建。macOS 和 Linux 用本地 Responses 端点验证工具调用和 TUI 审批。
 
 在包含 [工作流](.github/workflows/ci.yml) 的提交上创建版本标签，再推送该标签。
 

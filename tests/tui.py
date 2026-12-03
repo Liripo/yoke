@@ -36,11 +36,11 @@ class Terminal:
         require(result.returncode == 0, result.stderr.strip() or f"tmux {args[0]} failed")
         return result.stdout.strip()
 
-    def start(self):
+    def start(self, *args):
         env = {**self.cli.env, "TERM": "tmux-256color"}
         self.run(
             "new-session", "-d", "-s", "verify", "-x", "108", "-y", "30", "-c", str(self.cli.cwd),
-            "/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()), str(self.cli.binary),
+            "/usr/bin/env", "-i", *(f"{key}={value}" for key, value in env.items()), str(self.cli.binary), *args,
         )
         self.run("set-option", "-w", "remain-on-exit", "on")
 
@@ -76,6 +76,8 @@ class Terminal:
                 and len(self.cli.requests) >= requests
             ):
                 return self.screen
+            if self.run("display-message", "-p", "#{pane_dead}") == "1":
+                break
             time.sleep(0.1)
         raise RuntimeError(f"expected {text!r} in the terminal and {requests} model requests")
 
@@ -1109,13 +1111,28 @@ def cancel_waiting_response(terminal, cli):
 
 
 def exercise_hot_reload(terminal, cli):
+    manifest = json.loads((ROOT / "nsh.json").read_text(encoding="utf-8"))
+    manifest.update(entry="ui/App.tsx", rust=str(ROOT))
+    manifest.pop("icon", None)
+    (cli.cwd / "nsh.json").write_text(json.dumps(manifest), encoding="utf-8")
+    shutil.copyfile(ROOT / "rust-toolchain.toml", cli.cwd / "rust-toolchain.toml")
+    cli.env.update(
+        CARGO_HOME=os.environ.get("CARGO_HOME", str(Path.home() / ".cargo")),
+        RUSTUP_HOME=os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup")),
+        CARGO_TARGET_DIR=str(Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()),
+    )
+    for name in ("CARGO_BUILD_JOBS", "CARGO_NET_OFFLINE"):
+        if name in os.environ:
+            cli.env[name] = os.environ[name]
+    for name in ("HTTP_PROXY", "HTTPS_PROXY"):
+        cli.env.pop(name, None)
     entry = cli.cwd / "ui/App.tsx"
     entry.parent.mkdir()
     source = (ROOT / "ui/App.tsx").read_text(encoding="utf-8")
     entry.write_text(source, encoding="utf-8")
 
-    terminal.start()
-    terminal.expect("输入消息")
+    terminal.start("run", "ui/App.tsx", "--target", "tui", "--port", "0")
+    terminal.expect("输入消息", timeout=1800)
     terminal.submit("/status")
     terminal.expect("模型：模型未就绪")
     terminal.type("Draft during reload")
@@ -1129,8 +1146,7 @@ def exercise_hot_reload(terminal, cli):
     entry.write_text("const = ;", encoding="utf-8")
     terminal.expect("Development error")
     entry.write_text(updated, encoding="utf-8")
-    screen = terminal.expect("# Draft during reload")
-    require("Development error" not in screen, "the corrected source did not clear the diagnostics")
+    terminal.expect("# Draft during reload", absent="Development error")
     exit_terminal(terminal)
 
 
@@ -1193,9 +1209,14 @@ def exercise_persistent_prompt_history(tmux, binary, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/debug/yoke")
-    parser.add_argument("--dev", action="store_true", help="verify hot reload with a tui-dev build")
+    parser.add_argument("--dev", action="store_true", help="verify hot reload with the NSH CLI")
     args = parser.parse_args()
-    binary = args.bin.resolve()
+    if args.dev:
+        nsh = shutil.which("nsh")
+        require(nsh is not None, "install nsh to run the hot reload test")
+        binary = Path(nsh).resolve()
+    else:
+        binary = args.bin.resolve()
     tmux = shutil.which("tmux")
     require(tmux is not None, "install tmux to run the TUI test")
     with tempfile.TemporaryDirectory(prefix="yoke-tui-", dir="/tmp") as scratch:

@@ -3,29 +3,6 @@ use anyhow::Result;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use {nsh_platform_gpui as desktop, nsh_platform_gpui::AppSource, yoke::APP_ID};
 
-#[cfg(any(target_os = "macos", target_os = "linux", windows))]
-pub fn run() -> Result<()> {
-    use desktop::set_ui_sets;
-
-    let sets = vec![nsh_base::registry(), yoke::registry()];
-    #[cfg(feature = "gui-dev")]
-    {
-        set_ui_sets(sets.clone());
-        desktop::dev::init_logging();
-        crate::ui_dev::run("ui/desktop/App.tsx", &sets, Some("desktop"), |url| {
-            run_window(AppSource::DevServer(url))
-        })
-    }
-    #[cfg(not(feature = "gui-dev"))]
-    {
-        set_ui_sets(sets);
-        let bundle = desktop::Bundle::source(
-            include_str!(concat!(env!("OUT_DIR"), "/yoke-desktop.js")).into(),
-        );
-        run_window(AppSource::Bundle(bundle))
-    }
-}
-
 #[cfg(target_os = "macos")]
 fn set_app_icon() -> Result<()> {
     use anyhow::Context;
@@ -42,11 +19,14 @@ fn set_app_icon() -> Result<()> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
-fn run_window(source: AppSource) -> Result<()> {
+pub fn run() -> Result<()> {
     use anyhow::Context;
     use desktop::{AppOptions, Appearance, open_app_window};
     use std::{cell::RefCell, rc::Rc};
 
+    desktop::set_ui_sets(vec![nsh_base::registry(), yoke::registry()]);
+    let bundle =
+        desktop::Bundle::source(include_str!(concat!(env!("OUT_DIR"), "/yoke-desktop.js")).into());
     let startup_error = Rc::new(RefCell::new(None));
     let error = Rc::clone(&startup_error);
     let options = AppOptions {
@@ -75,7 +55,8 @@ fn run_window(source: AppSource) -> Result<()> {
         let result = (|| {
             #[cfg(target_os = "macos")]
             set_app_icon()?;
-            open_app_window(source, options, app).context("open the Yoke desktop window")?;
+            open_app_window(AppSource::Bundle(bundle), options, app)
+                .context("open the Yoke desktop window")?;
             Ok(())
         })();
         match result {

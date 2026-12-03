@@ -1,6 +1,4 @@
 mod tui;
-#[cfg(feature = "tui-dev")]
-mod ui_dev;
 
 use std::{
     env,

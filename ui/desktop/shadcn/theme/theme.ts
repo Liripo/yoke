@@ -399,16 +399,16 @@ export const chart = {
   },
 };
 
-/** Corner radii by layer, read reactively from `theme.json` + active `ThemeSpec`. */
+/** Corner radii in points from the active theme. */
 export const shape = {
   get control(): number {
-    return readToken("radius-md") as number;
+    return activeSpec().tokens.radius.control;
   },
   get container(): number {
-    return readToken("radius-lg") as number;
+    return activeSpec().tokens.radius.container;
   },
   get modal(): number {
-    return readToken("radius-xl") as number;
+    return activeSpec().tokens.radius.modal;
   },
   get curve(): "continuous" | "circular" {
     return activeSpec().tokens.radius.curve;

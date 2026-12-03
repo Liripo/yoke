@@ -2,7 +2,22 @@
   "name": "Yoke",
   "id": "dev.yoke.agent",
   "version": "0.1.0",
+  "nsh": "=0.8.0",
   "icon": "assets/yoke-brand-mark.png",
+  "theme": {
+    "cssVars": {
+      "light": {
+        "composer-prompt": "#8D5900",
+        "transcript-prompt": "#EEE9DF",
+        "warning": "#754711"
+      },
+      "dark": {
+        "composer-prompt": "#F2D083",
+        "transcript-prompt": "#5A5F69",
+        "warning": "#EDC380"
+      }
+    }
+  },
   "rust": ".",
-  "entry": "ui/App.tsx"
+  "entry": "App.tsx"
 }

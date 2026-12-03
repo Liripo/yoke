@@ -14,10 +14,8 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
 use nsh_core::{Command, JsonValue};
-#[cfg(not(feature = "tui-dev"))]
-use nsh_platform_tui::Bundle;
 use nsh_platform_tui::{
-    AppOptions, AppView, ColorDepth, CursorStyle, Handled, Input, Modifiers, MouseButton,
+    AppOptions, AppView, Bundle, ColorDepth, CursorStyle, Handled, Input, Modifiers, MouseButton,
     MouseInput, MouseKind, NativeComponent, RunEvent,
 };
 use ratatui::crossterm::{
@@ -76,13 +74,15 @@ pub fn run() -> Result<()> {
     options.capabilities.background_color = Some(background);
     options.capabilities.foreground_color = Some(foreground);
     options.ui_sets.push(yoke::registry());
+    options.host.set_params(serde_json::Map::from_iter([(
+        "composerBackground".into(),
+        JsonValue::Bool(true),
+    )]));
     let clipboard = Arc::new(TerminalClipboard {
         remote: env::var_os("SSH_CONNECTION").is_some_and(|value| !value.is_empty()),
         ..TerminalClipboard::default()
     });
     options.clipboard = Some(clipboard.clone());
-    #[cfg(feature = "tui-dev")]
-    let sets = options.ui_sets.clone();
     let monochrome = options.capabilities.colors == ColorDepth::Monochrome;
     let mut surface = AppView::new(options);
     surface
@@ -96,22 +96,10 @@ pub fn run() -> Result<()> {
             }),
         )
         .map_err(anyhow::Error::msg)?;
-    #[cfg(feature = "tui-dev")]
-    {
-        crate::ui_dev::run("ui/App.tsx", &sets, None, |url| {
-            surface
-                .connect_dev_server(url)
-                .context("connect the terminal development server")?;
-            run_terminal(surface, &clipboard, monochrome)
-        })
-    }
-    #[cfg(not(feature = "tui-dev"))]
-    {
-        surface.load(Bundle::source(
-            include_str!(concat!(env!("OUT_DIR"), "/yoke-ui.js")).into(),
-        ))?;
-        run_terminal(surface, &clipboard, monochrome)
-    }
+    surface.load(Bundle::source(
+        include_str!(concat!(env!("OUT_DIR"), "/yoke-ui.js")).into(),
+    ))?;
+    run_terminal(surface, &clipboard, monochrome)
 }
 
 #[derive(Default)]
@@ -238,12 +226,10 @@ fn run_terminal(
     const POLL_INTERVAL: Duration = Duration::from_millis(16);
     const COPY_FLASH_DURATION: Duration = Duration::from_millis(250);
     let app_error = Rc::new(RefCell::new(None));
-    if !cfg!(feature = "tui-dev") {
-        let reported = Rc::clone(&app_error);
-        surface.on_app_error(move |error| {
-            *reported.borrow_mut() = Some(io::Error::other(error.to_string()));
-        });
-    }
+    let reported = Rc::clone(&app_error);
+    surface.on_app_error(move |error| {
+        *reported.borrow_mut() = Some(io::Error::other(error.to_string()));
+    });
     let mut terminal = ratatui::try_init().context("open terminal")?;
     let result = (|| {
         execute!(io::stdout(), EnableMouseCapture, EnableBracketedPaste)?;

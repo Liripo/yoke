@@ -25,6 +25,8 @@ Yoke 的权限语义以本地 Codex 为准。修改权限时，对照 Codex 的�
 
 ## 验证改动
 
+改 TSX 时使用 `nsh.json` 声明版本的 NSH CLI，运行 `nsh check`，再按[开发命令](DEVELOPING.md)构建并实跑对应界面。
+
 改 Rust 代码时运行 `cargo fmt --all -- --check` 和 `cargo check --locked`。验证运行行为时执行一次 `cargo build --locked --bin yoke`，同一轮用例复用生成的二进制。
 
 从仓库根目录运行 `python3 .agents/skills/verify/drive.py doctor`，再把 `doctor` 换成与改动对应的用例。配置和凭据用 `providers`，stdin 用 `exec`，JSON 和诊断用 `output`，启动入口用 `entrypoints`，工具权限用 `permissions`。权限用例还要核对工作目录内外文件的实际变化，工具被拒绝后，这一轮对话仍可能成功结束。

@@ -1,4 +1,0 @@
-[alias]
-cli = "run --features tui-dev --bin yoke --"
-gui = "run --features gui-dev --bin yoke-desktop --"
-editor-types = "run --features editor-types --example nsh_editor_types"
