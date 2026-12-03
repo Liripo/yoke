@@ -1,7 +1,7 @@
 // Shared list looks: popup, rows, search, chevron, clear — used by select, combobox, calendar, date-picker.
 // Derived from NSH examples/nsh-gallery-ui (Apache-2.0, © Longbridge); modified. See NOTICE.
 
-import type { JSX, ViewStyle } from "nsh";
+import type { InputStyle, JSX, ViewStyle } from "nsh";
 import { platform, Text, View } from "nsh";
 import type { SelectEntry, SelectGroup } from "nsh/base";
 
@@ -200,8 +200,8 @@ const rowHeights = {
 } as const;
 
 /**
- * A row's content (`renderItem`): the title, bolder with a check while
- * chosen (`group-selected:`); `lead` before it (a flag, a dot, a face, an
+ * A row's content (`renderItem`): the title and a check while chosen
+ * (`group-selected:`); `lead` before it (a flag, a dot, a face, an
  * icon), `detail` under it, `note` after it.
  */
 export function OptionRow(props: {
@@ -226,10 +226,7 @@ export function OptionRow(props: {
     >
       {props.lead}
       <View style={{ flex: 1, minWidth: 0 }}>
-        <Text
-          class="group-selected:font-semibold font-normal"
-          style={{ numberOfLines: 1, fontSize: font.size("body"), color: colors.foreground }}
-        >
+        <Text style={{ numberOfLines: 1, fontSize: font.size("body"), color: colors.foreground }}>
           {props.item.title}
         </Text>
         <If when={props.detail}>
@@ -247,8 +244,10 @@ export function OptionRow(props: {
       <If when={props.note}>
         <Text
           style={{
+            maxWidth: "35%",
+            numberOfLines: 1,
             fontSize: font.size("detail"),
-            color: colors.faint,
+            color: colors.mutedForeground,
             fontVariant: ["tabular-nums"],
           }}
         >
@@ -322,12 +321,12 @@ export const listboxFooter = {
  * The search well at the top of a list (spread it on a searchable
  * `Select`): the field color in a recess, 32 high with a pointer, 40 on a
  * touch screen, 6 points above the rows; the text and a muted placeholder
- * as token classes, so they follow the theme.
+ * follow the theme.
  */
 export function listboxSearch() {
   return {
-    searchClass: `${pointer ? "text-sm" : "text-base"} text-foreground placeholder:text-muted-foreground`,
-    get searchStyle(): ViewStyle {
+    searchClass: "shrink-0 focus:border-ring",
+    get searchStyle(): InputStyle {
       // The field's own well: its fill, its edge (the theme decides how many sides it draws and in
       // which colour) and its corners, so a list's search reads as the field it is.
       const field = control("field");
@@ -336,6 +335,10 @@ export function listboxSearch() {
         paddingHorizontal: itemSpacing.pad,
         marginBottom: 6,
         backgroundColor: field.ground,
+        fontSize: font.size("body"),
+        color: colors.foreground,
+        placeholderColor: colors.mutedForeground,
+        caretColor: colors.brand,
         ...fieldEdgeWidths(field),
         ...fieldRestEdge(field),
         ...fieldCorners(field),

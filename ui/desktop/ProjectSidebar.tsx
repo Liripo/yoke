@@ -4,9 +4,10 @@ import type { Conversation } from "yoke/native";
 
 import { colors, motion } from "./shadcn/theme";
 import { Button, IconButton } from "./shadcn/ui/button";
-import { ChevronDown, ChevronRight, Copy, Ellipsis, Folder, FolderOpen, Icon } from "./shadcn/ui/lib/icons";
+import { Copy, Ellipsis, Folder, FolderOpen, Icon, SquarePen } from "./shadcn/ui/lib/icons";
 import type { IconNode } from "./shadcn/ui/lib/icons";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "./shadcn/ui/menu";
+import { desktopColors } from "./theme";
 
 export type Projects = Awaited<ReturnType<Conversation["listProjects"]>>;
 export type ArchivedProject = Projects["archived"][number];
@@ -15,18 +16,18 @@ type Project = Projects["active"][number];
 type Session = Awaited<ReturnType<Conversation["listSessions"]>>[number];
 type RecentSession = Awaited<ReturnType<Conversation["listRecentSessions"]>>[number];
 
-type ProjectAction = "open-folder" | "copy-path" | "archive";
+export type ProjectAction = "new-chat" | "show-files" | "open-folder" | "copy-path" | "archive";
 type SidebarRow =
   | { kind: "project"; key: string; project: Project }
   | { kind: "heading"; key: string; label: string }
-  | { kind: "chat"; key: string; project: Project; session: Session; recent: boolean };
+  | { kind: "chat"; key: string; project?: Project; session: Session; recent: boolean };
 
 const archiveIcon: IconNode = [
   ["rect", { x: "2", y: "3", width: "20", height: "5", rx: "1" }],
   ["path", { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4" }],
 ];
 
-const sidebarButton: ViewStyle = { minWidth: 0, height: 36, justifyContent: "flex-start" };
+const sidebarButton: ViewStyle = { minWidth: 0, height: 32, justifyContent: "flex-start" };
 
 function ProjectMenuItem(props: { testID: string; icon: IconNode; label: string; onSelect: () => void }) {
   return (
@@ -61,19 +62,18 @@ function ProjectMenu(props: {
           testID={`project-menu-${props.path}`}
           accessibilityLabel={`${props.name}的项目操作`}
           tooltip="项目操作"
-          class="group/trigger"
           size="sm"
+          icon={Ellipsis}
           disabled={props.disabled}
-        >
-          <View
-            class={`group-hover/project:opacity-100 group-focus-within/project:opacity-100 group-focus/trigger:opacity-100 ${props.open ? "opacity-100" : "opacity-0"}`}
-            style={motion.transition("opacity", "state")}
-          >
-            <Icon icon={Ellipsis} size={16} tint="muted-foreground" />
-          </View>
-        </IconButton>
+        />
       </MenuTrigger>
       <MenuContent placement="right" offset={5} margin={8} popupStyle={{ minWidth: 158 }}>
+        <ProjectMenuItem
+          testID={`project-show-files-${props.path}`}
+          label="显示文件"
+          icon={Folder}
+          onSelect={() => props.onAction("show-files")}
+        />
         <ProjectMenuItem
           testID={`project-open-folder-${props.path}`}
           label={
@@ -112,7 +112,7 @@ type ProjectSidebarProps = {
   menuPath?: string;
   disabled: boolean;
   onOpenProject: (path: string) => void;
-  onOpenChat: (path: string, sessionId: string) => void;
+  onOpenChat: (path: string | undefined, sessionId: string) => void;
   onMenuChange: (path: string, open: boolean) => void;
   onAction: (path: string, action: ProjectAction) => void;
 };
@@ -121,12 +121,10 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
   const rows = computed(() => {
     const result: SidebarRow[] = [];
     const activePaths = new Set(props.projects.map(({ path }) => path));
-    const visibleSessions = new Set<string>();
     for (const project of props.projects) {
       result.push({ kind: "project", key: `project-${project.path}`, project });
       if (props.expanded && project.path === props.selectedPath) {
         for (const session of props.sessions) {
-          visibleSessions.add(session.id);
           result.push({ kind: "chat", key: `session-${session.id}`, project, session, recent: false });
         }
       }
@@ -140,8 +138,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
     const yesterdayChats: RecentSession[] = [];
     const earlierChats: RecentSession[] = [];
     for (const entry of props.recent) {
-      if (!activePaths.has(entry.project.path)) continue;
-      if (entry.project.path === props.selectedPath && visibleSessions.has(entry.id)) continue;
+      if (entry.project && !activePaths.has(entry.project.path)) continue;
       const time = entry.updatedAtMs ?? 0;
       const chats = time >= today.getTime() ? todayChats : time >= yesterday.getTime() ? yesterdayChats : earlierChats;
       chats.push(entry);
@@ -158,7 +155,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
         result.push({ kind: "heading", key, label });
         for (const session of items) {
           const { project } = session;
-          result.push({ kind: "chat", key: `recent-session-${session.id}`, project, session, recent: true });
+          result.push({ kind: "chat", key: `recent-session-${session.id}`, project: project ?? undefined, session, recent: true });
         }
       }
     }
@@ -174,7 +171,7 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
       contentClass="px-3 pb-3"
       each={rows()}
       keyExtractor={({ key }) => key}
-      estimatedItemSize={36}
+      estimatedItemSize={32}
     >
       {(item) => {
         const projectRow = () => {
@@ -193,19 +190,20 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
         const expanded = () => projectSelected() && props.expanded;
         const chatSelected = () => {
           const row = chatRow();
-          return row !== undefined && props.activeId === row.session.id && props.selectedPath === row.project.path;
+          return row !== undefined && props.activeId === row.session.id && props.selectedPath === row.project?.path;
         };
         return (
           <View>
             <If when={projectRow()}>
               {(entry) => (
                 <View
-                  class="group/project h-9 flex-row items-center gap-1"
+                  class={`group/project flex-row items-center gap-1 ${entry().path === props.projects[0]?.path ? "" : "pt-1.5"}`}
                 >
                   <Button
                     testID={`project-${entry().path}`}
                     accessibilityLabel={entry().name}
                     accessibilityHint={expanded() ? "已展开，按下收起聊天" : "按下展开聊天"}
+                    accessibilityState={{ expanded: expanded() }}
                     tooltip={entry().displayPath}
                     variant="ghost"
                     size="sm"
@@ -216,19 +214,33 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
                     onPress={() => props.onOpenProject(entry().path)}
                   >
                     <View class="min-w-0 flex-1 flex-row items-center gap-2">
-                      <Icon icon={expanded() ? FolderOpen : Folder} size={15} tint={projectSelected() ? "foreground" : "muted-foreground"} />
-                      <Text class={`min-w-0 flex-1 truncate text-base ${projectSelected() ? "font-medium text-foreground" : "text-muted-foreground"}`}>{entry().name}</Text>
-                      <Icon icon={expanded() ? ChevronDown : ChevronRight} size={12} tint="muted-foreground" />
+                      <Icon icon={expanded() ? FolderOpen : Folder} size={15} tint={desktopColors.quiet} />
+                      <Text class={`min-w-0 flex-1 truncate text-sm ${projectSelected() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>{entry().name}</Text>
                     </View>
                   </Button>
-                  <ProjectMenu
-                    path={entry().path}
-                    name={entry().name}
-                    open={props.menuPath === entry().path}
-                    disabled={props.disabled}
-                    onOpenChange={(open) => props.onMenuChange(entry().path, open)}
-                    onAction={(action) => props.onAction(entry().path, action)}
-                  />
+                  <View
+                    class={`shrink-0 flex-row items-center gap-1 group-hover/project:opacity-100 group-focus-within/project:opacity-100 ${props.menuPath === entry().path ? "opacity-100" : "opacity-0"}`}
+                    style={motion.transition("opacity", "state")}
+                  >
+                    <ProjectMenu
+                      path={entry().path}
+                      name={entry().name}
+                      open={props.menuPath === entry().path}
+                      disabled={props.disabled}
+                      onOpenChange={(open) => props.onMenuChange(entry().path, open)}
+                      onAction={(action) => props.onAction(entry().path, action)}
+                    />
+                    <IconButton
+                      testID={`project-new-chat-${entry().path}`}
+                      accessibilityLabel={`在 ${entry().name} 新建聊天`}
+                      tooltip="新建项目聊天"
+                      variant="ghost"
+                      size="sm"
+                      icon={SquarePen}
+                      disabled={props.disabled}
+                      onPress={() => props.onAction(entry().path, "new-chat")}
+                    />
+                  </View>
                 </View>
               )}
             </If>
@@ -237,20 +249,20 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
                 <View>
                   <Button
                     testID={row().recent ? `recent-session-${row().session.id}` : `session-${row().session.id}`}
-                    accessibilityLabel={row().recent ? `${row().session.title}，${row().project.name}` : row().session.title}
-                    tooltip={row().recent ? `${row().session.title}\n${row().project.displayPath}` : row().session.title}
+                    accessibilityLabel={row().recent && row().project ? `${row().session.title}，${row().project?.name}` : row().session.title}
+                    tooltip={row().recent && row().project ? `${row().session.title}\n${row().project?.displayPath}` : row().session.title}
                     variant="ghost"
                     size="sm"
                     style={[
                       sidebarButton,
-                      { borderWidth: 0, paddingLeft: row().recent ? 8 : 31 },
-                      chatSelected() ? { backgroundColor: colors.card, backgroundImage: "none", boxShadow: "none" } : null,
+                      { borderWidth: 0, height: row().recent ? 32 : 30, paddingLeft: row().recent ? 8 : 31 },
+                      chatSelected() ? { backgroundColor: desktopColors.selected, backgroundImage: "none", boxShadow: "none" } : null,
                     ]}
                     disabled={props.disabled}
                     selected={chatSelected()}
-                    onPress={() => props.onOpenChat(row().project.path, row().session.id)}
+                    onPress={() => props.onOpenChat(row().project?.path, row().session.id)}
                   >
-                    <Text class={`min-w-0 flex-1 truncate text-base ${chatSelected() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>
+                    <Text class={`min-w-0 flex-1 truncate text-sm ${chatSelected() ? "font-semibold text-foreground" : "text-muted-foreground"}`}>
                       {row().session.title}
                     </Text>
                   </Button>
@@ -259,8 +271,8 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             </If>
             <If when={heading()}>
               {(row) => (
-                <View class={row().key === "recent-heading" ? "h-9 justify-end px-1 pb-2" : "px-2 pb-1 pt-2"}>
-                  <Text testID={row().key} role="header" class="text-sm font-semibold text-muted-foreground">{row().label}</Text>
+                <View class={row().key === "recent-heading" ? "px-1 pb-1.5 pt-5" : "px-2 pb-1 pt-2"}>
+                  <Text testID={row().key} role="header" class="text-xs font-semibold" style={{ color: desktopColors.quiet }}>{row().label}</Text>
                 </View>
               )}
             </If>

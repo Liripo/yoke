@@ -158,12 +158,15 @@ export function currentTheme(): string | null {
 }
 
 /** Reactive token proxy object backed by NSH `token()`. */
-function tokenGetters<K extends string>(names: Record<K, keyof Tokens>): Record<K, string> {
+function tokenGetters<K extends string>(
+  names: Record<K, keyof Tokens>,
+  fallback: (key: K) => string | undefined,
+): Record<K, string> {
   const out = {} as Record<K, string>;
   for (const key of Object.keys(names) as K[]) {
     Object.defineProperty(out, key, {
       enumerable: true,
-      get: () => token(names[key]) as string,
+      get: () => token(names[key]) ?? fallback(key),
     });
   }
   return out;
@@ -231,7 +234,12 @@ const COLOR_TOKENS = {
 } as unknown as Record<ColorRole, keyof Tokens>;
 
 /** Palette colors read reactively from active `theme.json` tokens. */
-export const colors: Palette = tokenGetters(COLOR_TOKENS);
+export const colors: Palette = tokenGetters(COLOR_TOKENS, (key) => {
+  // The GPUI development host can expose only the built-in NSH tokens.
+  const palette = activeSpec().tokens[isDark() ? "dark" : "light"];
+  if (key === "brand") return palette.brand ?? palette.primary;
+  if (key === "line") return palette.line;
+});
 
 /**
  * Read one token by name. Same reason as `COLOR_TOKENS`: a consumer without `theme.json` does not

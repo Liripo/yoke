@@ -1,14 +1,16 @@
 pub(crate) mod approvals;
 mod attachments;
 mod file_picker;
+mod git;
 mod model_cache;
 mod prompt_history;
 mod sessions;
 pub(crate) mod turn_input;
 mod usage;
+mod workspace_files;
 
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -38,6 +40,7 @@ use crate::permissions::InteractivePermissions;
 use crate::skills::{self, SkillSummary};
 
 use approvals::{ActivityGuard, ApprovalDecision, ApprovalPrompt, ApprovalRelay};
+use git::{GitDiff, GitStatus};
 use model_cache::ModelDiscovery;
 use sessions::{
     Exchange, OpenedSession, ProjectCatalog, RecentSession, SessionStore, SessionSummary,
@@ -45,6 +48,7 @@ use sessions::{
 };
 use turn_input::{FollowUp, TurnInput};
 use usage::{TurnUsage, UsageDay};
+use workspace_files::{WorkspaceFileList, WorkspaceFilePreview};
 
 static TERMINAL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -169,15 +173,33 @@ enum Request {
 pub struct Conversation {
     runtime: Option<Runtime>,
     directory: PathBuf,
+    independent: bool,
+    workspace_directory: Result<Arc<cap_std::fs::Dir>, String>,
     requests: mpsc::Sender<Request>,
     approvals: Arc<ApprovalRelay>,
 }
 
+/// Start or resume a chat in an app-managed directory outside the project list.
+#[derive(JsObject)]
+pub struct IndependentChatOptions {
+    /// The saved independent chat to reopen, if any.
+    #[prop(skip_none)]
+    pub session_id: Option<String>,
+}
+
 #[class]
 impl Conversation {
-    /// Start a conversation bound to the supplied directory, or to the launch directory.
-    pub fn new(directory: Option<String>, adding: Option<bool>) -> Result<Self, String> {
+    /// Start a project conversation, a launch-directory conversation, or an independent chat.
+    pub fn new(
+        directory: Option<String>,
+        adding: Option<bool>,
+        chat: Option<IndependentChatOptions>,
+    ) -> Result<Self, String> {
         let explicit = directory.is_some();
+        let independent = chat.is_some();
+        if explicit && independent {
+            return Err("独立聊天不能关联项目目录。".into());
+        }
         let directory = match directory {
             Some(directory) => {
                 let directory = PathBuf::from(directory)
@@ -191,7 +213,11 @@ impl Conversation {
                 }
                 directory
             }
-            None => launch_directory().map_err(|err| format!("无法解析当前工作目录。{err}"))?,
+            None => match chat {
+                Some(chat) => SessionStore::independent_directory(chat.session_id.as_deref())
+                    .map_err(|err| format!("无法准备独立聊天。{err:#}"))?,
+                None => launch_directory().map_err(|err| format!("无法解析当前工作目录。{err}"))?,
+            },
         };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -205,10 +231,24 @@ impl Conversation {
         }
         let (requests, inbox) = mpsc::channel(1);
         let approvals = Arc::new(ApprovalRelay::default());
-        runtime.spawn(run_session(directory.clone(), inbox, approvals.clone()));
+        runtime.spawn(run_session(
+            directory.clone(),
+            independent,
+            inbox,
+            approvals.clone(),
+        ));
+        let workspace_directory = if independent {
+            Err("此聊天未关联项目。".into())
+        } else {
+            workspace_files::open_root(&directory)
+                .map(Arc::new)
+                .map_err(|error| format!("无法浏览项目目录。{error}"))
+        };
         Ok(Self {
             runtime: Some(runtime),
             directory,
+            independent,
+            workspace_directory,
             requests,
             approvals,
         })
@@ -217,6 +257,68 @@ impl Conversation {
     /// Return the project that owns this conversation.
     pub fn project(&self) -> Project {
         Project::for_directory(&self.directory)
+    }
+
+    /// List the immediate children of a workspace-relative directory, or the workspace root.
+    pub async fn workspace_files(
+        this: Instance<Self>,
+        path: Option<String>,
+    ) -> Result<WorkspaceFileList, String> {
+        let task = this.with(|conversation| {
+            let directory = conversation.workspace_directory.clone()?;
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            Ok::<_, String>(runtime.spawn_blocking(move || {
+                workspace_files::list(&directory, path.as_deref().unwrap_or_default())
+            }))
+        })?;
+        task.await
+            .map_err(|error| format!("无法读取文件列表。{error}"))?
+            .map_err(|error| format!("无法读取文件列表。{error}"))
+    }
+
+    /// Read a bounded text preview of a workspace-relative regular file.
+    pub async fn workspace_file_preview(
+        this: Instance<Self>,
+        path: String,
+    ) -> Result<WorkspaceFilePreview, String> {
+        let task = this.with(|conversation| {
+            let directory = conversation.workspace_directory.clone()?;
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            Ok::<_, String>(
+                runtime.spawn_blocking(move || workspace_files::preview(&directory, &path)),
+            )
+        })?;
+        task.await
+            .map_err(|error| format!("无法预览文件。{error}"))?
+            .map_err(|error| format!("无法预览文件。{error}"))
+    }
+
+    /// Read the project's current Git branch and local changes, if it is in a repository.
+    pub async fn git_status(this: Instance<Self>) -> Result<Option<GitStatus>, String> {
+        let task = this.with(|conversation| {
+            let directory = conversation.directory.clone();
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn_blocking(move || git::status(&directory))
+        });
+        task.await
+            .map_err(|err| format!("无法读取 Git 状态。{err}"))?
+            .map_err(|err| format!("无法读取 Git 状态。{err:#}"))
+    }
+
+    /// Read the unified diff of a repository-relative path in the selected Git change group.
+    pub async fn git_diff(
+        this: Instance<Self>,
+        path: String,
+        group: String,
+    ) -> Result<GitDiff, String> {
+        let task = this.with(|conversation| {
+            let directory = conversation.directory.clone();
+            let runtime = conversation.runtime.as_ref().expect("live conversation");
+            runtime.spawn_blocking(move || git::diff(&directory, &path, &group))
+        });
+        task.await
+            .map_err(|err| format!("无法读取文件变更。{err}"))?
+            .map_err(|err| format!("无法读取文件变更。{err:#}"))
     }
 
     /// Ask the packaged terminal frontend to exit its event loop.
@@ -332,7 +434,13 @@ impl Conversation {
 
     /// Open a native folder picker, starting in the conversation directory.
     pub async fn select_project_folder(this: Instance<Self>) -> Result<Option<String>, String> {
-        let directory = this.with(|conversation| conversation.directory.clone());
+        let directory = this.with(|conversation| {
+            if conversation.independent {
+                launch_directory().unwrap_or_else(|_| conversation.picker_directory())
+            } else {
+                conversation.picker_directory()
+            }
+        });
         Ok(
             file_picker::select(directory, file_picker::Selection::Project)
                 .await?
@@ -375,7 +483,7 @@ impl Conversation {
     pub async fn select_attachment_files(
         this: Instance<Self>,
     ) -> Result<Vec<AttachmentFile>, String> {
-        let directory = this.with(|conversation| conversation.directory.clone());
+        let directory = this.with(|conversation| conversation.picker_directory());
         file_picker::select(directory, file_picker::Selection::Attachments)
             .await?
             .into_iter()
@@ -673,6 +781,16 @@ impl Conversation {
     }
 }
 
+impl Conversation {
+    fn picker_directory(&self) -> PathBuf {
+        if self.directory.is_dir() {
+            self.directory.clone()
+        } else {
+            launch_directory().unwrap_or_else(|_| self.directory.clone())
+        }
+    }
+}
+
 impl Drop for Conversation {
     fn drop(&mut self) {
         self.approvals.interrupt();
@@ -799,9 +917,23 @@ impl Session {
         prompt: Prompt,
         settings: Settings,
         cwd: &Path,
+        independent: bool,
         approvals: &Arc<ApprovalRelay>,
         cancellation: CancellationToken,
     ) -> Result<TurnResult> {
+        if independent {
+            match fs::create_dir(cwd) {
+                Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return Err(error).context("无法创建独立聊天目录。");
+                }
+                _ => {}
+            }
+            anyhow::ensure!(
+                cwd.is_dir() && cwd.canonicalize()? == cwd,
+                "独立聊天目录已变化。"
+            );
+        }
+        let store = SessionStore::for_conversation(cwd, independent)?;
         let mut partial_reasoning = String::new();
         let mut partial_tools = Vec::<ToolActivity>::new();
         let mut trace = Vec::<TraceItem>::new();
@@ -811,7 +943,7 @@ impl Session {
                 return Ok(None);
             }
             let mut expanded = expanded?;
-            SessionStore::for_workspace(cwd)?.prepare_to_send(&mut self.transcript)?;
+            store.prepare_to_send(&mut self.transcript)?;
             let Some(files) = attachments::load(prompt.attachments, &cancellation).await? else {
                 return Ok(None);
             };
@@ -875,7 +1007,7 @@ impl Session {
                 }
                 let reasoning = (!partial_reasoning.is_empty()).then_some(partial_reasoning);
                 let (session_id, warning) = self.record_exchange(
-                    cwd,
+                    &store,
                     Exchange {
                         prompt: prompt.display,
                         reply: None,
@@ -912,7 +1044,7 @@ impl Session {
             .extend(follow_ups.into_iter().map(|text| ("user".into(), text)));
         self.history.push(("assistant".into(), reply.clone()));
         let (session_id, warning) = self.record_exchange(
-            cwd,
+            &store,
             Exchange {
                 prompt: prompt.display,
                 reply: Some(reply.clone()),
@@ -942,11 +1074,11 @@ impl Session {
 
     fn record_exchange(
         &mut self,
-        cwd: &Path,
+        store: &SessionStore<'_>,
         exchange: Exchange,
     ) -> (Option<String>, Option<String>) {
         self.transcript.messages.push(exchange);
-        match SessionStore::for_workspace(cwd).and_then(|store| store.save(&mut self.transcript)) {
+        match store.save(&mut self.transcript) {
             Ok(id) => (Some(id), None),
             Err(error) => (None, Some(format!("无法保存会话。{error:#}"))),
         }
@@ -955,6 +1087,7 @@ impl Session {
 
 async fn run_session(
     cwd: PathBuf,
+    independent: bool,
     mut inbox: mpsc::Receiver<Request>,
     approvals: Arc<ApprovalRelay>,
 ) {
@@ -968,13 +1101,21 @@ async fn run_session(
                 activity,
                 reply,
             } => {
-                let result =
-                    Box::pin(session.send(prompt, settings, &cwd, &approvals, cancellation)).await;
+                let result = Box::pin(session.send(
+                    prompt,
+                    settings,
+                    &cwd,
+                    independent,
+                    &approvals,
+                    cancellation,
+                ))
+                .await;
                 drop(activity);
                 let _ = reply.send(result);
             }
             Request::List { reply } => {
-                let result = SessionStore::for_workspace(&cwd).and_then(|store| store.list());
+                let result = SessionStore::for_conversation(&cwd, independent)
+                    .and_then(|store| store.list());
                 let _ = reply.send(result);
             }
             Request::Open {
@@ -983,7 +1124,8 @@ async fn run_session(
                 reply,
             } => {
                 let result = match id {
-                    Some(id) => SessionStore::for_workspace(&cwd).and_then(|store| store.load(&id)),
+                    Some(id) => SessionStore::for_conversation(&cwd, independent)
+                        .and_then(|store| store.load(&id)),
                     None => Ok(Transcript::default()),
                 }
                 .map(|transcript| {

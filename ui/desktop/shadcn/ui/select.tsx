@@ -41,6 +41,7 @@ import {
   clearButtonLook,
   clearInset,
   listboxProps,
+  listboxSearch,
   ListboxEmpty,
   ListboxHeader,
   OptionRow,
@@ -55,7 +56,7 @@ import {
   type Slot,
 } from "./lib/state";
 import { controlSize } from "./lib/surface";
-import { type Live, read } from "./lib/utils";
+import { joinClass, type Live, read } from "./lib/utils";
 
 /** The root: it owns the open flag, the value and the items its parts register. */
 export type SelectProps = {
@@ -116,6 +117,8 @@ export type SelectContentProps = Omit<
 export type SelectTriggerProps = {
   /** A `SelectValue` (its placeholder); a string is the placeholder itself. */
   children?: string | JSX.Element;
+  /** Title for the selected value when the options come from an external list. */
+  displayTitle?: string;
   /** An icon before the title, in the muted color (none in the terminal). */
   icon?: IconNode;
   /** Content before the title (a flag, a status's dot). */
@@ -218,7 +221,7 @@ export function SelectTrigger(props: SelectTriggerProps) {
   ctx.triggerLayout.set(() => splitTriggerStyle(props.style).layout);
   ctx.trigger.set(
     <Picker
-      title={titleOf(ctx)}
+      title={props.displayTitle ?? titleOf(ctx)}
       placeholder={ctx.value() == null}
       open={ctx.open()}
       disabled={ctx.root.disabled}
@@ -272,10 +275,13 @@ export function SelectContent(props: SelectContentProps) {
     "renderItem",
     "renderGroup",
     "empty",
+    "searchClass",
+    "searchStyle",
     "clearButtonClass",
     "clearButtonStyle",
     "clearButton",
   ]);
+  const search = listboxSearch();
   return (
     // The select's box in the app's layout: `nsh/base`'s Select fills it, and the trigger's own
     // layout goes on it, since base's view sizes to its content.
@@ -308,6 +314,8 @@ export function SelectContent(props: SelectContentProps) {
             backdropStyle={[chrome.backdropStyle, props.backdropStyle ?? null]}
             itemClass={props.itemClass ?? chrome.itemClass}
             itemStyle={[chrome.itemStyle, props.itemStyle ?? null]}
+            searchClass={joinClass(search.searchClass, props.searchClass)}
+            searchStyle={[search.searchStyle, props.searchStyle ?? null]}
             renderItem={props.renderItem ?? ((item: SelectEntry) => <OptionRow item={item} />)}
             renderGroup={props.renderGroup ?? ((group) => <ListboxHeader group={group} />)}
             empty={props.empty ?? <ListboxEmpty label="No results" />}

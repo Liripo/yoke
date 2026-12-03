@@ -13,6 +13,8 @@
 
 保存 TSX 会热更新。验证 Windows AppContainer、终端剪贴板或光标时，使用构建出的 Yoke 二进制。
 
+NSH 0.8.0 的 GPUI 开发宿主可能在启动时打印 `Tokens is not supported on this platform and is ignored`。这条日志指 GPUI 系统控件的调色，应用视图仍使用 NSH 主题。上游已[修正这条日志](https://github.com/longbridge/nsh/commit/dedbef94e3f948b48e462c1d1afc54933bf6e90d)。
+
 ## 检查和构建
 
 `nsh check` 和 `nsh build` 都会生成编辑器类型。

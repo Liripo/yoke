@@ -10,6 +10,7 @@ import { Input } from "./shadcn/ui/input";
 import { ChevronDown, ChevronRight, Plus, X } from "./shadcn/ui/lib/icons";
 import { ListboxEmpty } from "./shadcn/ui/lib/listbox";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "./shadcn/ui/select";
+import { desktopColors } from "./theme";
 
 type ProviderSnapshot = ReturnType<typeof Conversation.providerSettings>;
 type Provider = ProviderSnapshot["providers"][number];
@@ -185,7 +186,7 @@ function DefaultModelSettings(props: {
           </Button>
         </View>
       </View>
-      <Card class="px-4" style={{ gap: 16 }}>
+      <Card class="px-4" style={{ gap: 16, borderColor: desktopColors.rule, boxShadow: "none" }}>
         <View class={`gap-4 ${sideBySide() ? "flex-row" : "flex-col"}`}>
           <SettingField label="提供商" class={sideBySide() ? "flex-1" : undefined}>
             <SettingsSelect
@@ -228,9 +229,9 @@ function DefaultModelSettings(props: {
             />
           </SettingField>
         </If>
-        <If when={!current().provider && props.snapshot.environmentModel}>
+        <If when={!current().provider}>
           <Text class="text-sm leading-5 text-muted-foreground">
-            全局配置优先使用环境变量 OPENAI_MODEL 指定的模型。
+            全局配置从环境变量 OPENAI_* 和 config.toml 读取模型、服务地址和 API 密钥。环境变量优先。
           </Text>
         </If>
         <If when={failure()}>
@@ -341,7 +342,7 @@ function ProviderEditor(props: {
   }
 
   return (
-    <View testID="provider-editor" class="gap-4 border-t bg-background p-4" style={{ borderColor: colors.line }}>
+    <View testID="provider-editor" class="gap-4 border-t p-4" style={{ backgroundColor: desktopColors.workspace, borderColor: desktopColors.rule }}>
       <If when={!initial}>
         <SettingField label="提供商名称">
           <Input
@@ -489,17 +490,21 @@ export function ProviderSettings(props: {
   const snapshot = signal<ProviderSnapshot | undefined>(undefined);
   const editor = signal<Editor | undefined>(undefined);
   const failure = signal("");
+  const refreshed = signal(false);
   let addProviderButton: ViewRef | undefined;
   let returnFocus: (() => void) | undefined;
 
-  function load() {
+  function load(reload = false) {
     try {
       const settings = Conversation.providerSettings();
       batch(() => {
         snapshot.set(settings);
         failure.set("");
+        refreshed.set(reload);
       });
+      if (reload) props.onSave();
     } catch (error: unknown) {
+      refreshed.set(false);
       failure.set(`无法读取模型设置。 ${errorMessage(error)}`);
     }
   }
@@ -516,6 +521,8 @@ export function ProviderSettings(props: {
 
   function apply(next: ProviderSnapshot) {
     snapshot.set(next);
+    refreshed.set(false);
+    failure.set("");
     props.onSave();
   }
 
@@ -547,7 +554,7 @@ export function ProviderSettings(props: {
       <If when={snapshot()} else={
         <View class="items-start gap-2">
           <Text role="alert" class="text-sm text-destructive">{failure()}</Text>
-          <Button size="lg" variant="outline" disabled={props.disabled} onPress={load}>重新读取设置</Button>
+          <Button size="lg" variant="outline" disabled={props.disabled} onPress={() => load(true)}>重新读取设置</Button>
         </View>
       }>
         {(settings) => (
@@ -556,19 +563,27 @@ export function ProviderSettings(props: {
             <View class="w-full gap-3">
               <View class="flex-row flex-wrap items-center justify-between gap-2">
                 <Text testID="provider-settings-heading" role="header" class="text-lg font-semibold text-foreground">模型提供商</Text>
-                <Button
-                  ref={addProviderButton}
-                  testID="add-provider"
-                  variant="outline"
-                  size="lg"
-                  icon={Plus}
-                  disabled={props.disabled || !!editor()}
-                  onPress={() => openEditor({ kind: "create" }, () => addProviderButton?.focus())}
-                >
-                  添加提供商
-                </Button>
+                <View class="flex-row items-center gap-2">
+                  <Button testID="reload-provider-settings" variant="ghost" size="default"
+                    tooltip="重新读取本地模型配置" disabled={props.disabled || !!editor()} onPress={() => load(true)}>
+                    重新读取
+                  </Button>
+                  <Button
+                    ref={addProviderButton}
+                    testID="add-provider"
+                    variant="outline"
+                    size="default"
+                    icon={Plus}
+                    disabled={props.disabled || !!editor()}
+                    onPress={() => openEditor({ kind: "create" }, () => addProviderButton?.focus())}
+                  >
+                    添加提供商
+                  </Button>
+                </View>
               </View>
-              <Card style={{ paddingVertical: 0, gap: 0 }}>
+              <If when={failure()}><Text role="alert" class="text-sm text-destructive">{failure()}</Text></If>
+              <If when={refreshed()}><Text accessibilityLiveRegion="polite" class="text-sm text-muted-foreground">已读取本地配置。</Text></If>
+              <Card style={{ paddingVertical: 0, gap: 0, borderColor: desktopColors.rule, boxShadow: "none" }}>
                 <If when={!settings().providers.length && !editor()}>
                   <Text class="px-4 py-3.5 text-sm text-muted-foreground">还没有添加模型提供商。</Text>
                 </If>

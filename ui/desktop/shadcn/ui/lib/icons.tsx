@@ -257,6 +257,12 @@ export const Smile: IconNode = [
   ["circle", { cx: "12", cy: "12", r: "10" }],
 ];
 
+/** The `SquarePen` icon. */
+export const SquarePen: IconNode = [
+  ["path", { d: "M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" }],
+  ["path", { d: "M16 4l4 4m-10 6 1-4 7-7a2 2 0 0 1 3 3l-7 7-4 1Z" }],
+];
+
 /** The `TriangleAlert` icon. */
 export const TriangleAlert: IconNode = [
   ["path", { d: "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" }],

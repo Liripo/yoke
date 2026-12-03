@@ -21,7 +21,7 @@ fn set_app_icon() -> Result<()> {
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn run() -> Result<()> {
     use anyhow::Context;
-    use desktop::{AppOptions, Appearance, open_app_window};
+    use desktop::{AppOptions, open_app_window};
     use std::{cell::RefCell, rc::Rc};
 
     desktop::set_ui_sets(vec![nsh_base::registry(), yoke::registry()]);
@@ -33,7 +33,6 @@ pub fn run() -> Result<()> {
         app_id: APP_ID.into(),
         title: "Yoke".into(),
         size: (1120, 760),
-        appearance: Appearance::Light,
         ..Default::default()
     };
     let application = gpui_kit::application();

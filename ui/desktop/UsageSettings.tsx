@@ -6,6 +6,7 @@ import { Button } from "./shadcn/ui/button";
 import { Card } from "./shadcn/ui/card";
 import { Popover, PopoverContent, PopoverTrigger } from "./shadcn/ui/popover";
 import { Segmented, SegmentedItem, SegmentedList } from "./shadcn/ui/segmented";
+import { desktopColors } from "./theme";
 
 type LoadUsage = Conversation["usageByDay"];
 type UsageDay = Awaited<ReturnType<LoadUsage>>[number];
@@ -56,7 +57,7 @@ function Metric(props: { label: string; count: number | null | undefined }) {
   return (
     <View class="min-w-[94px] flex-1 gap-1">
       <Text class="text-sm text-muted-foreground">{props.label}</Text>
-      <Text class="text-2xl leading-8 font-semibold text-foreground">{formatCount(props.count)}</Text>
+      <Text class="font-mono text-2xl leading-8 font-semibold text-foreground">{formatCount(props.count)}</Text>
     </View>
   );
 }
@@ -158,7 +159,7 @@ export function UsageSettings(props: { load: LoadUsage }) {
         )}
       </If>
       <If when={state().kind === "ready"}>
-        <Card class="px-4" style={{ gap: 16 }}>
+        <Card class="px-4" style={{ gap: 16, borderColor: desktopColors.rule, boxShadow: "none" }}>
           <View class="flex-row flex-wrap gap-4">
             <Metric label="完成轮数" count={turns()} />
             <Metric label="输入 token" count={input()} />

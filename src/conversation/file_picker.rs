@@ -30,7 +30,12 @@ pub(super) async fn open_folder(directory: String) -> Result<(), String> {
         .map_err(str::to_owned)
 }
 
-#[cfg(all(any(target_os = "linux", windows), feature = "gui"))]
+// The NSH development host supplies desktop file requests without Yoke's `gui` feature.
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "gui"))
+))]
 pub(super) async fn open_folder(directory: String) -> Result<(), String> {
     if !std::path::Path::new(&directory).is_dir() {
         return Err("项目文件夹已移动或不可访问。".into());
@@ -38,10 +43,7 @@ pub(super) async fn open_folder(directory: String) -> Result<(), String> {
     nsh_core::element::open_path(directory).await
 }
 
-#[cfg(not(all(
-    any(target_os = "macos", target_os = "linux", windows),
-    feature = "gui"
-)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) async fn open_folder(_directory: String) -> Result<(), String> {
     Err("打开项目文件夹需要桌面界面。".into())
 }
@@ -98,7 +100,11 @@ fn open_panel(directory: &std::path::Path, selection: Selection) -> Result<Vec<S
         .collect()
 }
 
-#[cfg(all(any(target_os = "linux", windows), feature = "gui"))]
+#[cfg(any(
+    windows,
+    target_os = "linux",
+    all(target_os = "macos", not(feature = "gui"))
+))]
 pub(super) async fn select(
     directory: PathBuf,
     selection: Selection,
@@ -124,10 +130,7 @@ pub(super) async fn select(
         .collect()
 }
 
-#[cfg(not(all(
-    any(target_os = "macos", target_os = "linux", windows),
-    feature = "gui"
-)))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 pub(super) async fn select(
     _directory: PathBuf,
     _selection: Selection,

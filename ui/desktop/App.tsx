@@ -1,29 +1,46 @@
-import { batch, cleanup, Clipboard, computed, effect, host, keymap, LayoutAnimation, List, mount, platform, reduceMotion, Scroll, setColorScheme, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, host, keymap, LayoutAnimation, List, mount, platform, reduceMotion, Scroll, setColorScheme, signal, Storage, Text, View } from "nsh";
 import type { InputRef, ListRef, ViewRef } from "nsh";
+import { Command, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Window } from "nsh/desktop";
 import { Conversation } from "yoke/native";
 
 import { ContextButton } from "./ContextButton";
 import { ProjectSidebar } from "./ProjectSidebar";
-import type { ArchivedProject, Projects } from "./ProjectSidebar";
+import type { ArchivedProject, ProjectAction, Projects } from "./ProjectSidebar";
 import { SettingsPage } from "./SettingsPage";
 import type { SettingsSection } from "./SettingsPage";
 import { ChatTurn, Prompt, TurnActivity } from "./Transcript";
 import type { Message, ToolActivity } from "./Transcript";
+import { WorkspacePane } from "./WorkspacePane";
+import type { WorkspaceTab } from "./WorkspacePane";
 import { colors, motion, selectTheme } from "./shadcn/theme";
-import shadcn from "./shadcn/theme/themes/shadcn";
+import { desktopColors, desktopTheme } from "./theme";
+import type { DesktopAppearance } from "./theme";
 import { Button, IconButton, RoundButton } from "./shadcn/ui/button";
 import { Card } from "./shadcn/ui/card";
 import { Dialog, DialogContent, DialogFooter, DialogTitle } from "./shadcn/ui/dialog";
 import { Input } from "./shadcn/ui/input";
-import { ArrowUp, ChevronDown, File, Folder, Icon, PanelLeft, Plus, Settings, TriangleAlert, X } from "./shadcn/ui/lib/icons";
+import { ArrowUp, Check, ChevronDown, File, Folder, Icon, PanelLeft, Plus, Search, Settings, SquarePen, TriangleAlert, X } from "./shadcn/ui/lib/icons";
+import type { IconNode } from "./shadcn/ui/lib/icons";
+import { ListboxEmpty, ListboxHeader, listboxProps, listboxSearch } from "./shadcn/ui/lib/listbox";
 import { Popover, PopoverContent, PopoverTrigger } from "./shadcn/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "./shadcn/ui/select";
 import { Slider } from "./shadcn/ui/slider";
 import { Spinner } from "./shadcn/ui/spinner";
 
-setColorScheme("light");
-selectTheme(shadcn);
+setColorScheme("system");
+selectTheme(desktopTheme);
+
+const appearanceKey = "desktop.appearance";
+const addProjectValue = "add-project";
+const independentChatValue = "independent-chat";
+const minConversationWidth = 320;
+const minWorkspaceWidth = 320;
+const maxWorkspaceWidth = 880;
+const PanelRight: IconNode = [
+  ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }],
+  ["path", { d: "M15 4v16" }],
+];
 
 type Session = Awaited<ReturnType<Conversation["listSessions"]>>[number];
 type RecentSession = Awaited<ReturnType<Conversation["listRecentSessions"]>>[number];
@@ -67,6 +84,8 @@ const reasoningLevels = [
 type ReasoningOption = typeof defaultReasoning | (typeof reasoningLevels)[number];
 
 const customModelValue = "custom";
+const modelListLook = listboxProps();
+const modelSearchLook = listboxSearch();
 const emptyDraft: Draft = { text: "", files: [] };
 const emptyProjects: Projects = { active: [], archived: [] };
 const composerPickerStyle = {
@@ -143,10 +162,6 @@ function modelLabel(option: ModelOption) {
   return option.provider ? `${option.model} · ${option.provider}` : option.model;
 }
 
-function providerLabel(provider: string) {
-  return provider || "顶层配置";
-}
-
 function loadModelCatalog() {
   try {
     return Conversation.modelCatalog();
@@ -160,12 +175,17 @@ function errorMessage(error: unknown) {
 }
 
 function Chat() {
-  let conversation = new Conversation();
+  let conversation = new Conversation(undefined, undefined, {});
 
-  const launchPath = conversation.project().path;
   const projects = signal(emptyProjects);
   const project = signal<Project | undefined>(undefined);
   const sidebarCollapsed = signal(false);
+  const frameWidth = signal(0);
+  const workspaceOpen = signal(false);
+  const preferredWorkspaceWidth = signal<number | undefined>(undefined);
+  const inlineWorkspaceWidth = signal(0);
+  const workspaceTab = signal<WorkspaceTab>("files");
+  const appearance = signal<DesktopAppearance>("system");
   const projectExpanded = signal(true);
   const settingsOpen = signal(false);
   const compactSettings = signal(false);
@@ -202,11 +222,13 @@ function Chat() {
   let denyButton: ViewRef | undefined;
   let addProjectButton: ViewRef | undefined;
   let sidebarToggle: ViewRef | undefined;
+  let workspaceToggle: ViewRef | undefined;
   let settingsBackButton: ViewRef | undefined;
-  let initialSettingsSection: SettingsSection = "models";
+  let initialSettingsSection: SettingsSection = "general";
   let focusOnSettingsOpen = false;
   let cancelDeleteButton: ViewRef | undefined;
   let attachmentButton: ViewRef | undefined;
+  let appearanceChanged = false;
 
   const title = computed(() =>
     sessions().find(({ id }) => id === activeId())?.title ||
@@ -221,6 +243,41 @@ function Chat() {
   };
   const approval = () => runningTurn()?.approvals[0];
   const landing = () => !activeId() && !messages().length && !runningTurn() && activity().kind !== "opening";
+  const narrowFrame = () => frameWidth() < 1080;
+  const independentChat = () => project() === undefined;
+  const draftScope = () => project()?.path ?? independentChatValue;
+  const sidebarWidth = () => sidebarCollapsed() ? 56 : 224;
+  const workspaceVisible = () => !!project() && !settingsOpen() && workspaceOpen();
+  const workspaceInline = () => workspaceVisible() && !narrowFrame();
+  const workspaceMax = () => Math.max(minWorkspaceWidth,
+    Math.min(maxWorkspaceWidth, frameWidth() - sidebarWidth() - minConversationWidth));
+
+  function toggleWorkspace() {
+    if (!project() || settingsOpen()) return;
+    workspaceOpen.update((open) => !open);
+  }
+
+  function applyAppearance(value: DesktopAppearance) {
+    setColorScheme(value);
+    appearance.set(value);
+  }
+
+  async function changeAppearance(value: DesktopAppearance) {
+    appearanceChanged = true;
+    await Storage.setItem(appearanceKey, value);
+    applyAppearance(value);
+  }
+
+  effect(() => {
+    let active = true;
+    cleanup(() => { active = false; });
+    void Storage.getItem(appearanceKey).then((value) => {
+      if (active && !appearanceChanged && (value === "light" || value === "dark" || value === "system")) {
+        applyAppearance(value);
+      }
+    }).catch(() => {});
+  });
+
   const turnStatus = () => {
     const turn = runningTurn();
     if (!turn || approval()) return undefined;
@@ -230,20 +287,19 @@ function Chat() {
     return !tools.length && streamingReasoning() ? "正在思考…" : "正在处理…";
   };
   const currentModel = () => model()?.option ?? catalog()?.current;
-  const defaultModelValue = () => {
-    const current = catalog()?.current;
-    return current ? `default:${modelKey(current)}` : "default";
-  };
   const currentModelKey = () => {
     const current = currentModel();
     return current ? modelKey(current) : undefined;
   };
-  const modelValue = () => {
-    const selected = model()?.option;
-    return selected ? modelKey(selected) : defaultModelValue();
+  const modelProviderOverride = () => {
+    const selection = model();
+    return selection?.route === "explicit" ? selection.option.provider ?? "" : undefined;
   };
+  const usesGlobalModelCatalog = () => !(modelProviderOverride() ?? catalog()?.configuredProvider);
   const modelOptions = computed(() => {
     const options = new Map<string, ModelOption>();
+    const configured = catalog()?.current;
+    if (configured) options.set(modelKey(configured), configured);
     for (const option of catalog()?.models ?? []) options.set(modelKey(option), option);
     for (const discovery of discovered().values()) {
       for (const option of discovery.models) options.set(modelKey(option), option);
@@ -253,54 +309,54 @@ function Chat() {
     return options;
   });
   const discoveryActions = computed(() => {
-    const configured = catalog()?.configuredProvider ?? "";
-    const providers = Array.from(new Set([configured, ...(catalog()?.providers ?? []), ""]));
-    return providers.map((provider) => {
+    return (catalog()?.providers ?? []).map((provider) => {
       const state = discovered().get(provider);
       const loading = state?.kind === "loading" && state.explicit;
       const action = loading ? "正在获取" : state?.models.length ? "刷新模型" : "获取模型";
       return {
         value: `discover:${provider}`,
-        provider: provider === configured ? undefined : provider,
-        title: `${action} · ${providerLabel(provider)}`,
+        provider,
+        title: `${action} · ${provider}`,
         group: "模型目录",
         disabled: loading,
       };
     });
   });
-  const modelChoices = computed(() => {
-    const current = catalog()?.current;
-    const currentKey = current ? modelKey(current) : undefined;
-    const selected = modelValue();
-    const choices = [{ value: defaultModelValue(), title: current ? `默认 · ${modelLabel(current)}` : "默认模型" }];
-    for (const [value, option] of modelOptions()) {
-      if (value !== currentKey || selected === value) choices.push({ value, title: modelLabel(option) });
-    }
-    choices.push({ value: customModelValue, title: "输入模型 ID…" });
-    return choices;
+  const modelChoices = computed(() => [
+    ...Array.from(modelOptions(), ([value, option]) => ({ value, title: modelLabel(option) })),
+    { value: customModelValue, title: "输入模型 ID…" },
+  ]);
+  const modelMenuItems = computed(() => {
+    const selected = currentModelKey();
+    return [
+      ...modelChoices().map(({ value, title }) => ({ id: value, label: title, checked: value === selected })),
+      ...discoveryActions().map(({ value, title, group, disabled }) => ({ id: value, label: title, group, disabled })),
+    ];
   });
   const modelDiscoveryFeedback = computed(() => {
     const feedback = discoveryFeedback();
     if (!feedback) return undefined;
     const state = discovered().get(feedback.provider);
     if (!state) return undefined;
-    const provider = providerLabel(feedback.provider);
-    if (state.kind === "warning") return { message: `${provider} · ${state.message}`, warning: true };
+    const prefix = feedback.provider ? `${feedback.provider} · ` : "";
+    if (state.kind === "warning") return { message: `${prefix}${state.message}`, warning: true };
     if (state.kind === "loading") {
-      if (feedback.explicit || !state.models.length) return { message: `正在获取 ${provider} 的模型…`, warning: false };
+      if (feedback.explicit || !state.models.length) {
+        return { message: `${prefix}正在获取模型…`, warning: false };
+      }
       return undefined;
     }
     if (!feedback.explicit) return undefined;
     const message = state.models.length
-      ? `${provider} · 已获取 ${state.models.length} 个模型，打开菜单选择。`
-      : `${provider} · 模型目录为空，可手动输入模型 ID。`;
+      ? `${prefix}已获取 ${state.models.length} 个模型，打开菜单选择。`
+      : `${prefix}模型目录为空，可手动输入模型 ID。`;
     return { message, warning: false };
   });
   const modelName = () => {
     const current = currentModel();
-    return current ? modelLabel(current) : "默认模型";
+    return current ? modelLabel(current) : "未选择";
   };
-  const canSend = () => !!project() && !locked() && !editingModel() && !!draft().text.trim();
+  const canSend = () => !locked() && !editingModel() && !!draft().text.trim();
   const noticeText = (current: Notice) =>
     current.kind === "error" ? current.message : "已停止，草稿已恢复。";
 
@@ -311,17 +367,17 @@ function Chat() {
   }
 
   function rememberDraft() {
-    const path = project()?.path;
+    const path = draftScope();
     const current = draft();
-    if (!path || (!current.text && !current.files.length)) return;
+    if (!current.text && !current.files.length) return;
     const projectDrafts = drafts.get(path) ?? new Map<string | undefined, Draft>();
     projectDrafts.set(activeId(), current);
     drafts.set(path, projectDrafts);
   }
 
   function restoreDraft(id?: string) {
-    const path = project()?.path;
-    const projectDrafts = path ? drafts.get(path) : undefined;
+    const path = draftScope();
+    const projectDrafts = drafts.get(path);
     draft.set(projectDrafts?.get(id) ?? emptyDraft);
     projectDrafts?.delete(id);
   }
@@ -340,37 +396,31 @@ function Chat() {
     editingModel.set(false);
   }
 
-  function activateProject(next?: Conversation, sessionId?: string, exchanges: Message[] = []) {
+  function activateConversation(next: Conversation, independent: boolean, sessionId?: string, exchanges: Message[] = []) {
     rememberDraft();
     refreshId += 1;
-    if (next) conversation = next;
-    const current = next?.project();
+    conversation = next;
     batch(() => {
-      project.set(current ? { path: current.path, name: current.name, displayPath: current.displayPath } : undefined);
+      project.set(independent ? undefined : next.project());
       projectExpanded.set(true);
       discovered.set(new Map());
       sessions.set([]);
       historyError.set("");
       showSession(sessionId, exchanges);
     });
-    if (next) void refreshSessions();
+    if (!independent) void refreshSessions();
   }
 
-  function applyProjects(saved: Projects, preferredPath?: string) {
+  function applyProjects(saved: Projects) {
     const current = project();
-    if (current && saved.active.some(({ path }) => current.path === path)) {
+    if (!current || saved.active.some(({ path }) => current.path === path)) {
       projects.set(saved);
       return;
     }
 
-    const preferred = saved.active.find(({ path }) => path === preferredPath);
-    const candidates = preferred
-      ? [preferred, ...saved.active.filter(({ path }) => path !== preferredPath)]
-      : saved.active;
-
     let next: Conversation | undefined;
     let failure = "";
-    for (const candidate of candidates) {
+    for (const candidate of saved.active) {
       try {
         next = new Conversation(candidate.path);
         break;
@@ -380,13 +430,13 @@ function Chat() {
     }
     batch(() => {
       projects.set(saved);
-      if (current || next) activateProject(next);
+      if (next) activateConversation(next, false);
+      else activateConversation(new Conversation(undefined, undefined, {}), true);
       if (!next && failure) projectError.set(`无法打开项目。 ${failure}`);
     });
   }
 
   async function reloadProjects(options: {
-    preferredPath?: string;
     animate?: boolean;
     fallback?: (known: Projects) => Projects;
   } = {}) {
@@ -394,7 +444,7 @@ function Chat() {
       const saved = await conversation.listProjects();
       if (options.animate) animateSidebar();
       projectError.set("");
-      applyProjects(saved, options.preferredPath);
+      applyProjects(saved);
     } catch (error: unknown) {
       if (options.fallback) applyProjects(options.fallback(projects()));
       projectError.set(errorMessage(error));
@@ -412,7 +462,7 @@ function Chat() {
     }
   }
 
-  function openSettings(initialSection: SettingsSection = "models", focusBack = false) {
+  function openSettings(initialSection: SettingsSection = "general", focusBack = false) {
     if (locked()) return;
     if (settingsOpen()) {
       if (focusBack) settingsBackButton?.focus();
@@ -431,8 +481,7 @@ function Chat() {
   function closeSettings() {
     if (locked()) return;
     settingsOpen.set(false);
-    if (project()) composer?.focus();
-    else (sidebarCollapsed() ? sidebarToggle : addProjectButton)?.focus();
+    composer?.focus();
   }
 
   async function changeProject(directory?: string, sessionId?: string) {
@@ -456,7 +505,7 @@ function Chat() {
       const opened = sessionId === undefined ? undefined : await next.openSession(sessionId);
       projectError.set("");
       animateSidebar();
-      activateProject(next, sessionId, opened?.messages);
+      activateConversation(next, false, sessionId, opened?.messages);
       settingsOpen.set(false);
       changed = true;
       if (directory === undefined) await reloadProjects();
@@ -469,13 +518,46 @@ function Chat() {
     }
   }
 
+  async function openIndependentChat(id?: string) {
+    if (locked()) return;
+    settingsOpen.set(false);
+    if (independentChat() && id === activeId() && (id !== undefined || landing())) {
+      composer?.focus();
+      return;
+    }
+    activity.set({ kind: "opening" });
+    try {
+      const next = new Conversation(undefined, undefined, { sessionId: id });
+      const opened = id === undefined ? undefined : await next.openSession(id);
+      activateConversation(next, true, id, opened?.messages);
+    } catch (error: unknown) {
+      notice.set({ kind: "error", message: `无法打开聊天。 ${errorMessage(error)}` });
+    } finally {
+      activity.set({ kind: "idle" });
+      composer?.focus();
+    }
+  }
+
   function changeProjectMenu(path: string, open: boolean) {
     if (open && !locked()) projectMenu.set(path);
     else if (!open && projectMenu() === path) projectMenu.set(undefined);
   }
 
-  async function projectAction(path: string, action: "open-folder" | "copy-path" | "archive") {
+  async function projectAction(path: string, action: ProjectAction) {
     if (locked()) return;
+    if (action === "new-chat") {
+      if (path === project()?.path) await openSession();
+      else await changeProject(path);
+      return;
+    }
+    if (action === "show-files") {
+      if (path !== project()?.path) await changeProject(path);
+      if (path === project()?.path) {
+        workspaceTab.set("files");
+        workspaceOpen.set(true);
+      }
+      return;
+    }
     if (action === "archive") {
       await changeArchive(path, true);
       return;
@@ -598,7 +680,7 @@ function Chat() {
   }
 
   async function addAttachments() {
-    if (locked() || editingModel() || !project()) return;
+    if (locked() || editingModel()) return;
     activity.set({ kind: "picking-attachments" });
     let added = false;
     try {
@@ -626,7 +708,7 @@ function Chat() {
   }
 
   async function send(prompt = draft().text) {
-    if (locked() || editingModel() || !project() || !prompt.trim()) return;
+    if (locked() || editingModel() || !prompt.trim()) return;
     refreshModelCatalog();
     const selected = model();
     const modelProvider = selected?.route === "explicit" ? selected.option.provider ?? "" : undefined;
@@ -774,9 +856,7 @@ function Chat() {
 
   function openModelPicker() {
     refreshModelCatalog();
-    const selection = model();
-    const provider = selection?.route === "explicit" ? selection.option.provider ?? "" : undefined;
-    void discoverModels(provider, false);
+    void discoverModels(modelProviderOverride(), false);
   }
 
   function chooseModel(value: string | null) {
@@ -788,13 +868,11 @@ function Chat() {
         modelDraft.set(model()?.option.model ?? "");
         editingModel.set(true);
       });
-    } else if (value === defaultModelValue()) {
-      selectModel();
-      discoveryFeedback.set(undefined);
     } else if (value !== null) {
       const selected = modelOptions().get(value);
       if (selected) {
-        selectModel({ option: selected, route: "explicit" });
+        const configured = catalog()?.current;
+        selectModel(configured && modelKey(configured) === value ? undefined : { option: selected, route: "explicit" });
         discoveryFeedback.set(undefined);
       }
     }
@@ -832,10 +910,11 @@ function Chat() {
       keymap.bind("escape", stop, { when: "always", overFocused: true });
     }
   });
-  keymap.bind("mod+n", () => { void openSession(); }, { when: "always" });
-  keymap.bind("mod+,", () => openSettings("models", true), { when: "always", overFocused: true });
+  keymap.bind("mod+n", () => { void openIndependentChat(); }, { when: "always" });
+  keymap.bind("mod+,", () => openSettings("general", true), { when: "always", overFocused: true });
+  keymap.bind("mod+alt+b", toggleWorkspace, { when: "always", overFocused: true });
   effect(() => {
-    void reloadProjects({ preferredPath: launchPath }).finally(() => activity.set({ kind: "idle" }));
+    void reloadProjects().finally(() => activity.set({ kind: "idle" }));
     void refreshRecentSessions();
   });
 
@@ -846,11 +925,15 @@ function Chat() {
   });
 
   const conversationColumn = "w-full max-w-[768px] mx-auto px-6";
+
   return (
-    <View class="flex-1 flex-row bg-background">
-      <View class={`shrink-0 border-r bg-muted ${sidebarCollapsed() ? "w-14" : "w-56"}`} style={{ borderColor: colors.line }}>
-        <View class={`h-16 shrink-0 flex-row items-center ${sidebarCollapsed() ? "justify-center" : "justify-between px-4"}`}>
-          <If when={!sidebarCollapsed()}><Text class="text-xl font-bold text-primary">Yoke</Text></If>
+    <View class="flex-1 flex-row" onLayout={({ bounds }) => frameWidth.set(bounds.size.width)}>
+      <View class="shrink-0 flex-col border-r" accessibilityElementsHidden={settingsOpen()}
+        style={{ width: sidebarWidth(), display: settingsOpen() ? "none" : "flex", backgroundColor: desktopColors.sidebar, borderColor: desktopColors.rule }}>
+        <View class={`h-14 shrink-0 flex-row items-center ${sidebarCollapsed() ? "justify-center" : "justify-between px-4"}`}>
+          <If when={!sidebarCollapsed()}>
+            <Text class="text-xl font-bold" style={{ color: desktopColors.ink, letterSpacing: -0.7 }}>Yoke</Text>
+          </If>
           <IconButton
             ref={(node) => { sidebarToggle = node; }}
             testID="toggle-sidebar"
@@ -866,17 +949,20 @@ function Chat() {
           />
         </View>
 
-        <View class={`shrink-0 pb-4 ${sidebarCollapsed() ? "items-center" : "px-3"}`}>
+        <View class={`shrink-0 pb-5 ${sidebarCollapsed() ? "items-center" : "px-3"}`}>
           <Button
             testID="new-conversation"
             accessibilityLabel="新建聊天"
-            tooltip={`在当前项目新建聊天 · ${keymap.label("mod+n")}`}
-            variant={locked() || !project() ? "ghost" : "default"}
+            tooltip={`新建不关联项目的聊天 · ${keymap.label("mod+n")}`}
+            variant="outline"
             size="lg"
-            icon={Plus}
-            style={sidebarCollapsed() ? { width: 34, paddingHorizontal: 0 } : { justifyContent: "flex-start" }}
-            disabled={locked() || !project()}
-            onPress={() => { void openSession(); }}
+            icon={SquarePen}
+            style={{
+              backgroundColor: desktopColors.paper, backgroundImage: "none", boxShadow: "none", borderColor: desktopColors.rule,
+              ...(sidebarCollapsed() ? { width: 34, paddingHorizontal: 0 } : { justifyContent: "flex-start" }),
+            }}
+            disabled={locked()}
+            onPress={() => { void openIndependentChat(); }}
           >
             {sidebarCollapsed() ? undefined : "新建聊天"}
           </Button>
@@ -887,23 +973,21 @@ function Chat() {
           style={{ display: sidebarCollapsed() ? "none" : "flex" }}
           accessibilityElementsHidden={sidebarCollapsed()}
         >
-          <View class="shrink-0 flex-row items-center justify-between gap-2 px-4 pb-2">
-            <Text testID="projects-heading" role="header" class="text-sm font-semibold text-muted-foreground">
+          <View class="shrink-0 flex-row items-center justify-between gap-2 px-4 pb-1">
+            <Text testID="projects-heading" role="header" class="text-xs font-semibold" style={{ color: desktopColors.quiet }}>
               项目
             </Text>
-            <Button
+            <IconButton
               ref={(node) => { addProjectButton = node; }}
               testID="add-project"
               accessibilityLabel="添加项目"
               tooltip="选择项目文件夹"
               variant="ghost"
-              size="lg"
+              size="sm"
               icon={Plus}
               disabled={locked()}
               onPress={() => { void changeProject(); }}
-            >
-              添加项目
-            </Button>
+            />
           </View>
 
           <ProjectSidebar
@@ -916,7 +1000,7 @@ function Chat() {
             menuPath={projectMenu()}
             disabled={locked()}
             onOpenProject={(path) => { void changeProject(path); }}
-            onOpenChat={(path, id) => { void changeProject(path, id); }}
+            onOpenChat={(path, id) => { void (path ? changeProject(path, id) : openIndependentChat(id)); }}
             onMenuChange={changeProjectMenu}
             onAction={(path, action) => { void projectAction(path, action); }}
           />
@@ -941,7 +1025,7 @@ function Chat() {
         <If when={sidebarCollapsed()}><View class="flex-1" /></If>
         <View
           class={`shrink-0 border-t py-2.5 ${sidebarCollapsed() ? "items-center" : "px-3"}`}
-          style={{ borderColor: colors.line }}
+          style={{ borderColor: desktopColors.rule }}
         >
           <Button
             testID="open-settings"
@@ -955,7 +1039,7 @@ function Chat() {
                 ? { width: 34, borderWidth: 0, paddingHorizontal: 0 }
                 : { justifyContent: "flex-start", borderWidth: 0, paddingHorizontal: 8 },
               settingsOpen() ? {
-                backgroundColor: colors.card,
+                backgroundColor: desktopColors.selected,
                 backgroundImage: "none",
                 boxShadow: "none",
               } : null,
@@ -969,12 +1053,19 @@ function Chat() {
         </View>
       </View>
 
-      <View class="min-w-0 flex-1" onLayout={({ bounds }) => compactSettings.set(bounds.size.width < 600)}>
+      <ResizablePanelGroup axis="horizontal" class="min-h-0 min-w-0 w-auto flex-1" style={{ pointerEvents: "box-none", zIndex: 1 }}
+        handleClass="bg-border group-hover:bg-ring group-active:bg-primary"
+        handleThumbClass="h-6 w-0.5 rounded-full bg-muted-foreground opacity-40 group-hover:opacity-80"
+        handleAccessibilityLabel="调整右侧栏宽度">
+      <ResizablePanel minSize={workspaceInline() ? minConversationWidth : 0} class="min-h-0">
+      <View class="min-w-0 flex-1" style={{ backgroundColor: desktopColors.workspace }} onLayout={({ bounds }) => compactSettings.set(bounds.size.width < 600)}>
       <If when={settingsOpen()}>
         <SettingsPage
           archived={projects().archived}
           compact={compactSettings()}
           initialSection={initialSettingsSection}
+          appearance={appearance()}
+          onAppearanceChange={changeAppearance}
           disabled={locked()}
           error={projectError()}
           backButtonRef={(node) => {
@@ -994,7 +1085,7 @@ function Chat() {
         />
       </If>
       <View
-        class="min-w-0 flex-1"
+        class="min-w-0 flex-1 flex-col"
         style={{ display: settingsOpen() ? "none" : "flex" }}
         accessibilityElementsHidden={settingsOpen()}
       >
@@ -1004,44 +1095,35 @@ function Chat() {
           <Button size="sm" variant="outline" onPress={() => sidebarCollapsed.set(false)}>展开侧栏</Button>
         </View>
       </If>
-      <If when={project()} else={
-        <View testID="no-active-project" class="flex-1 min-w-0">
-          <View class={`${conversationColumn} items-start gap-3 pt-24`}>
-            <Text role="header" class="text-2xl font-semibold text-foreground">
-              {busy() ? "正在加载项目…" : "没有活动项目"}
-            </Text>
-            <If when={!busy()}>
-              <Text class="text-sm text-muted-foreground">添加项目或恢复归档项目，即可开始聊天。</Text>
-              <View class="flex-row flex-wrap gap-2 pt-1">
-                <Button testID="empty-add-project" icon={Plus} onPress={() => { void changeProject(); }}>
-                  添加项目
-                </Button>
-                <If when={projects().archived.length}>
-                  <Button testID="open-archived-projects" variant="outline" onPress={() => openSettings("archives", true)}>
-                    查看归档项目
-                  </Button>
+      <View class="flex-1 min-w-0">
+        <View class="h-14 shrink-0 flex-row items-center gap-2 border-b px-4" style={{ borderColor: landing() ? "transparent" : desktopColors.rule, backgroundColor: desktopColors.workspace }}>
+          <View class="min-w-0 flex-1">
+            <If when={!landing()}>
+              <View class="min-w-0 flex-row items-center gap-2">
+                <If when={project()}>
+                  {(current) => (
+                    <View class="shrink flex-row items-center gap-2">
+                      <Icon icon={Folder} tint={desktopColors.quiet} size={15} />
+                      <Text class="max-w-32 shrink truncate text-sm text-muted-foreground" tooltip={current().displayPath}>{current().name}</Text>
+                      <View style={{ width: 1, height: 14, backgroundColor: desktopColors.rule }} />
+                    </View>
+                  )}
                 </If>
+                <Text role="header" class="min-w-0 flex-1 truncate text-sm font-semibold text-foreground" tooltip={title()}>{title()}</Text>
               </View>
             </If>
           </View>
-        </View>
-      }>
-      <View class="flex-1 min-w-0">
-        <View class="h-16 shrink-0 justify-center border-b" style={{ borderColor: colors.line }}>
-          <View class={`${conversationColumn} flex-row items-center justify-between gap-4`}>
-            <Text role="header" class="min-w-0 flex-1 truncate text-lg font-semibold text-foreground" tooltip={title()}>{title()}</Text>
-            <View class="flex-row items-center gap-1.5 min-w-0 max-w-[45%]">
-              <Icon icon={Folder} size={14} tint="muted-foreground" />
-              <Text
-                testID="project-path"
-                class="min-w-0 shrink truncate text-sm text-muted-foreground"
-                accessibilityLabel={project()?.displayPath}
-                tooltip={project()?.displayPath}
-              >
-                {project()?.name}
-              </Text>
-            </View>
-          </View>
+          <If when={project()}><IconButton
+            testID="toggle-workspace-pane"
+            ref={(node) => { workspaceToggle = node; }}
+            icon={PanelRight}
+            size="sm"
+            accessibilityLabel={workspaceVisible() ? "收起右侧面板" : "打开右侧面板"}
+            accessibilityState={{ expanded: workspaceVisible() }}
+            tooltip={`${workspaceVisible() ? "收起右侧面板" : "打开右侧面板"} · ${keymap.label("mod+alt+b")}`}
+            style={{ backgroundColor: workspaceVisible() ? desktopColors.selected : "transparent" }}
+            onPress={toggleWorkspace}
+          /></If>
         </View>
 
         <List
@@ -1086,12 +1168,29 @@ function Chat() {
         <If when={landing()}><View class="min-h-0 flex-1" /></If>
         <View class={`${conversationColumn} shrink-0 gap-3 pb-5`}>
           <If when={landing()}>
-            <Text
-              role="header"
-              class="pb-3 text-3xl leading-9 font-semibold text-foreground"
-            >
-              开始新的任务
-            </Text>
+            <View class="items-center pb-5">
+              <Text role="header" class="font-semibold" style={{ color: desktopColors.ink, fontSize: 26, lineHeight: 34 }}>{independentChat() ? "新建聊天" : "开始新的任务"}</Text>
+            </View>
+          </If>
+          <If when={landing()}>
+            <View class="self-start">
+              <Select value={draftScope()} disabled={locked()} onChange={({ value }) => {
+                if (value === addProjectValue) void changeProject();
+                else if (value === independentChatValue) void openIndependentChat();
+                else if (value && value !== project()?.path) void changeProject(value);
+              }}>
+                <SelectTrigger testID="draft-project" accessibilityLabel={project() ? `任务项目：${project()?.displayPath}` : "不关联项目"}
+                  displayTitle={project()?.name ?? "不关联项目"}
+                  icon={project() ? Folder : undefined} variant="outline" style={{ ...composerPickerStyle, width: 160 }} />
+                <SelectContent minWidth={200} cover={false}>
+                  <SelectItem value={independentChatValue}>不关联项目</SelectItem>
+                  <Each of={projects().active} key={(entry) => entry.path}>
+                    {(entry) => <SelectItem value={entry().path}>{entry().name}</SelectItem>}
+                  </Each>
+                  <SelectItem value={addProjectValue}>添加项目…</SelectItem>
+                </SelectContent>
+              </Select>
+            </View>
           </If>
           <If when={turnStatus()}>
             {(status) => (
@@ -1148,10 +1247,12 @@ function Chat() {
           <Card
             class="px-3"
             style={{
-              gap: 8,
-              paddingTop: 8,
-              paddingBottom: 12,
-              borderColor: composerFocused() ? colors.ring : colors.border,
+              gap: 7,
+              paddingTop: 10,
+              paddingBottom: 10,
+              borderRadius: 16,
+              backgroundColor: desktopColors.paper,
+              borderColor: composerFocused() ? desktopColors.focus : desktopColors.rule,
               ...motion.transition("border-color", "fast"),
             }}
           >
@@ -1193,9 +1294,9 @@ function Chat() {
               onFocus={() => composerFocused.set(true)}
               onBlur={() => composerFocused.set(false)}
               onSubmit={({ text }) => { void send(text); }}
-              placeholder="给 Yoke 发消息"
+              placeholder={independentChat() ? "问个问题，或描述你想做的事" : "描述任务，或问一个关于代码的问题"}
               submitBehavior="submit"
-              style={{ minHeight: 44, borderWidth: 0, paddingHorizontal: 5, paddingTop: 8, fontSize: 16 }}
+              style={{ minHeight: 48, borderWidth: 0, paddingHorizontal: 5, paddingTop: 7, fontSize: 15 }}
               focusStyle={{ outlineWidth: 0 }}
               focusWithinStyle={{ outlineWidth: 0 }}
             />
@@ -1244,6 +1345,7 @@ function Chat() {
                 <Popover
                   open={composerPopup() === "model"}
                   onOpenChange={({ open }) => changeComposerPopup("model", open)}
+                  onOpen={openModelPicker}
                 >
                   <PopoverTrigger>
                     <Button
@@ -1263,40 +1365,70 @@ function Chat() {
                       }}
                     >
                       <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">
-                        {currentModel()?.model ?? "默认模型"}
+                        {currentModel()?.model ?? "选择模型"}
                       </Text>
-                      <Text class="shrink-0 text-xs text-muted-foreground">· {reasoning().title}</Text>
+                      <If when={reasoning().value !== "default"}>
+                        <Text class="shrink-0 text-xs text-muted-foreground">· {reasoning().title}</Text>
+                      </If>
                       <Icon icon={ChevronDown} size={14} tint="muted-foreground" />
                     </Button>
                   </PopoverTrigger>
                   <PopoverContent placement="top" align="end" offset={9} margin={12} width={288}>
                     <View class="gap-3">
                       <View class="gap-1.5">
-                        <Text class="text-xs font-semibold text-foreground">模型</Text>
+                        <View class="flex-row items-center justify-between gap-2">
+                          <Text class="text-xs font-semibold text-foreground">模型</Text>
+                          <If when={usesGlobalModelCatalog() && !editingModel()}>
+                            <Button variant="ghost" size="sm"
+                              disabled={discovered().get("")?.kind === "loading"}
+                              onPress={() => { void discoverModels("", true); }}>
+                              刷新模型
+                            </Button>
+                          </If>
+                        </View>
                         <If when={editingModel()} else={
-                          <Select
-                            value={modelValue()}
-                            onChange={({ value }) => chooseModel(value)}
-                            onOpen={openModelPicker}
-                          >
-                            <SelectTrigger
-                              testID="model-picker"
-                              accessibilityLabel={`模型：${modelName()}`}
-                              style={{ width: "100%" }}
-                            />
-                            <SelectContent
-                              minWidth={252}
-                              cover={false}
-                              items={[...discoveryActions(), ...modelChoices()]}
-                              searchable={modelChoices().length > 8}
-                              searchPlaceholder="搜索模型"
-                              searchAccessibilityLabel="搜索模型"
-                            >
-                              <Each of={modelChoices().filter((option) => option.value === modelValue())} key={(option) => option.value}>
-                                {(option) => <SelectItem value={option().value}>{modelName()}</SelectItem>}
-                              </Each>
-                            </SelectContent>
-                          </Select>
+                          <Command
+                            testID="model-picker"
+                            items={modelMenuItems()}
+                            accessibilityLabel="模型列表"
+                            searchAccessibilityLabel="搜索模型"
+                            placeholder="搜索模型"
+                            autoFocus
+                            onSelect={({ id }) => chooseModel(id)}
+                            onCancel={() => changeComposerPopup("model", false)}
+                            searchPrefix={<Icon icon={Search} size={14} tint={desktopColors.quiet} />}
+                            searchBarClass="focus-within:border-ring"
+                            searchBarStyle={{
+                              flexDirection: "row", alignItems: "center",
+                              gap: 6, paddingHorizontal: 8, marginBottom: 4, borderRadius: 7,
+                              borderWidth: 1, borderColor: desktopColors.rule, backgroundColor: desktopColors.sidebar,
+                            }}
+                            searchClass="min-w-0 flex-1"
+                            searchStyle={[modelSearchLook.searchStyle, {
+                              marginBottom: 0, paddingHorizontal: 0, borderWidth: 0,
+                              boxShadow: "none", backgroundColor: "transparent",
+                            }]}
+                            listStyle={{ maxHeight: 170 }}
+                            itemClass={modelListLook.itemClass}
+                            itemStyle={modelListLook.itemStyle}
+                            separatorStyle={{ height: 1, backgroundColor: desktopColors.rule }}
+                            empty={<ListboxEmpty label="没有匹配的模型" />}
+                            renderGroup={(group) => <ListboxHeader group={{ title: group.heading }} />}
+                            renderItem={(item) => {
+                              const option = modelOptions().get(item.id);
+                              return (
+                                <View class="min-h-8 min-w-0 flex-row items-center gap-2 px-2">
+                                  <Text class="min-w-0 flex-1 truncate text-sm text-foreground">{option?.model ?? item.label}</Text>
+                                  <If when={option?.provider}>
+                                    <Text class="min-w-0 truncate text-xs text-muted-foreground" style={{ maxWidth: "35%" }}>{option?.provider}</Text>
+                                  </If>
+                                  <View class="w-4 shrink-0 items-center">
+                                    <If when={item.checked}><Icon icon={Check} size={14} tint={desktopColors.brand} /></If>
+                                  </View>
+                                </View>
+                              );
+                            }}
+                          />
                         }>
                           <View class="gap-2">
                             <Input
@@ -1305,7 +1437,7 @@ function Chat() {
                               autoFocus
                               autoCapitalize="none"
                               autoCorrect={false}
-                              placeholder={currentModel()?.model ?? "使用默认模型"}
+                              placeholder={currentModel()?.model ?? "输入模型 ID"}
                               value={modelDraft()}
                               onChange={({ value }) => modelDraft.set(value)}
                               onSubmit={saveModel}
@@ -1340,12 +1472,15 @@ function Chat() {
                     testID="send-message"
                     accessibilityLabel="发送"
                     tooltip={`发送 · ${keymap.label("enter")}`}
-                    icon={ArrowUp}
                     side={32}
                     disabled={!canSend()}
                     onPress={() => { void send(); }}
-                    style={{ flexShrink: 0 }}
-                  />
+                    style={{ flexShrink: 0, backgroundColor: colors.foreground, backgroundImage: "none", borderWidth: 0, boxShadow: "none" }}
+                    hoverStyle={{ opacity: 0.85 }}
+                    disabledStyle={{ backgroundColor: colors.muted, opacity: 1 }}
+                  >
+                    <Icon icon={ArrowUp} size={16} tint={canSend() ? colors.background : colors.mutedForeground} />
+                  </RoundButton>
                 }>
                   {(turn) => (
                     <RoundButton
@@ -1353,46 +1488,50 @@ function Chat() {
                       accessibilityLabel={turn().kind === "stopping" ? "正在停止" : "停止"}
                       tooltip="停止 · Esc"
                       side={32}
+                    variant="secondary"
                       disabled={turn().kind === "stopping"}
                       onPress={stop}
-                      style={{ flexShrink: 0 }}
+                    style={{ flexShrink: 0, backgroundColor: colors.secondary, backgroundImage: "none", borderWidth: 0, boxShadow: "none" }}
                     >
-                      <View class="size-2.5 rounded-sm bg-primary-foreground" />
+                      <View class="size-2.5 rounded-sm bg-foreground" />
                     </RoundButton>
                   )}
                 </If>
               </View>
             </View>
           </Card>
-          <If when={landing()}>
-            <View class="self-start">
-              <Select
-                value={project()?.path ?? null}
-                disabled={locked()}
-                onChange={({ value }) => {
-                  if (value && value !== project()?.path) void changeProject(value);
-                }}
-              >
-                <SelectTrigger
-                  testID="draft-project"
-                  accessibilityLabel={`切换项目：${project()?.name ?? ""}`}
-                  icon={Folder}
-                  style={{ width: 188 }}
-                />
-                <SelectContent minWidth={188} cover={false}>
-                  <Each of={projects().active} key={(entry) => entry.path}>
-                    {(entry) => <SelectItem value={entry().path}>{entry().name}</SelectItem>}
-                  </Each>
-                </SelectContent>
-              </Select>
-            </View>
-          </If>
         </View>
         <If when={landing()}><View class="min-h-0" style={{ flexGrow: 1.5 }} /></If>
       </View>
+      </View>
+      </View>
+
+      </ResizablePanel>
+      {/* Reserve space for the workspace without remounting it when the window narrows. */}
+      <ResizablePanel visible={workspaceInline()} fixed class="min-h-0" style={{ pointerEvents: "none" }}
+        size={preferredWorkspaceWidth() ?? Math.min(630, Math.round(frameWidth() * 0.42))}
+        minSize={minWorkspaceWidth} maxSize={workspaceMax()}
+        onResize={({ size }) => preferredWorkspaceWidth.set(size)}>
+        <View class="min-h-0 flex-1" onLayout={({ bounds }) => inlineWorkspaceWidth.set(bounds.size.width)} />
+      </ResizablePanel>
+      </ResizablePanelGroup>
+
+      <If when={workspaceVisible()}>
+        <WorkspacePane
+          projectPath={project()?.path ?? ""}
+          frameWidth={frameWidth()}
+          width={narrowFrame() ? Math.min(540, Math.max(280, frameWidth() - 40)) : inlineWorkspaceWidth()}
+          running={busy()}
+          overlay={narrowFrame()}
+          tab={workspaceTab()}
+          onTabChange={workspaceTab.set}
+          loadFiles={(path) => conversation.workspaceFiles(path)}
+          loadPreview={(path) => conversation.workspaceFilePreview(path)}
+          loadGit={() => conversation.gitStatus()}
+          loadDiff={(path, group) => conversation.gitDiff(path, group)}
+          onClose={() => { workspaceOpen.set(false); workspaceToggle?.focus(); }}
+        />
       </If>
-      </View>
-      </View>
 
       <Dialog
         open={!!deleteTarget()}

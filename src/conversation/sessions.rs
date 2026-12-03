@@ -33,7 +33,9 @@ pub struct SessionSummary {
 pub struct RecentSession {
     pub id: String,
     pub title: String,
-    pub project: Project,
+    /// The owning project. Independent chats do not have one.
+    #[prop(skip_none)]
+    pub project: Option<Project>,
     #[prop(skip_none)]
     pub updated_at_ms: Option<u64>,
 }
@@ -99,6 +101,8 @@ const TURN: &str = "yoke.turn";
 struct Identity {
     workspace: Vec<u8>,
     title: String,
+    #[serde(default)]
+    independent: bool,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -166,6 +170,8 @@ impl Projects {
 #[derive(Deserialize, Serialize)]
 struct SessionIndex {
     workspace: Vec<u8>,
+    #[serde(default)]
+    independent: bool,
     order: u64,
     completed_at_ms: Option<u64>,
     log_bytes: u64,
@@ -177,20 +183,63 @@ struct IndexedSession {
     index: SessionIndex,
 }
 
+fn session_root() -> Result<PathBuf> {
+    let home = env::home_dir()
+        .filter(|home| !home.as_os_str().is_empty())
+        .context("找不到用户主目录。")?;
+    Ok(home.join(".yoke/sessions"))
+}
+
 pub(super) struct SessionStore<'a> {
     root: PathBuf,
     workspace: &'a [u8],
+    independent: bool,
 }
 
 impl<'a> SessionStore<'a> {
     pub(super) fn for_workspace(cwd: &'a Path) -> Result<Self> {
-        let home = env::home_dir()
-            .filter(|home| !home.as_os_str().is_empty())
-            .context("找不到用户主目录。")?;
+        Self::for_conversation(cwd, false)
+    }
+
+    pub(super) fn for_conversation(cwd: &'a Path, independent: bool) -> Result<Self> {
         Ok(Self {
-            root: home.join(".yoke/sessions"),
+            root: session_root()?,
             workspace: cwd.as_os_str().as_encoded_bytes(),
+            independent,
         })
+    }
+
+    fn owns(&self, session: &IndexedSession) -> bool {
+        session.index.workspace == self.workspace && session.index.independent == self.independent
+    }
+
+    pub(super) fn independent_directory(id: Option<&str>) -> Result<PathBuf> {
+        Self::independent_directory_at(&session_root()?, id)
+    }
+
+    fn independent_directory_at(sessions: &Path, id: Option<&str>) -> Result<PathBuf> {
+        let root = sessions.with_file_name("chat-workspaces");
+        fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+        let Some(id) = id else {
+            return Ok(root.join(Uuid::new_v4().simple().to_string()));
+        };
+
+        ensure!(valid_id(id), "找不到已保存的会话。");
+        let store = DirStore::open(sessions.join(id))?;
+        let conversation = rig_memory::load(&store, LOG)?;
+        let identity = read_identity(&conversation).context("找不到已保存的会话。")?;
+        let path = PathBuf::from(String::from_utf8(identity.workspace)?);
+        ensure!(
+            identity.independent
+                && path.parent() == Some(root.as_path())
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(valid_id),
+            "找不到已保存的独立聊天。"
+        );
+        Ok(path)
     }
 
     pub(super) fn list(&self) -> Result<Vec<SessionSummary>> {
@@ -200,7 +249,7 @@ impl<'a> SessionStore<'a> {
         Ok(self
             .sessions()?
             .into_iter()
-            .filter(|session| session.index.workspace == self.workspace)
+            .filter(|session| self.owns(session))
             .map(|session| SessionSummary {
                 id: session.id,
                 title: session.title,
@@ -214,13 +263,21 @@ impl<'a> SessionStore<'a> {
         Ok(self
             .sessions()?
             .into_iter()
-            .filter(|session| projects.status(&session.index.workspace) == ProjectStatus::Active)
+            .filter(|session| {
+                session.index.independent
+                    || projects.status(&session.index.workspace) == ProjectStatus::Active
+            })
             .filter_map(|session| {
-                let path = std::str::from_utf8(&session.index.workspace).ok()?;
+                let project = if session.index.independent {
+                    None
+                } else {
+                    let path = std::str::from_utf8(&session.index.workspace).ok()?;
+                    Some(Project::for_directory(Path::new(path)))
+                };
                 Some(RecentSession {
                     id: session.id,
                     title: session.title,
-                    project: Project::for_directory(Path::new(path)),
+                    project,
                     updated_at_ms: session.index.completed_at_ms,
                 })
             })
@@ -274,7 +331,11 @@ impl<'a> SessionStore<'a> {
         let projects = self.projects()?;
         let mut counts = BTreeMap::new();
         let mut paths = BTreeSet::new();
-        for session in self.sessions()? {
+        for session in self
+            .sessions()?
+            .into_iter()
+            .filter(|session| !session.index.independent)
+        {
             if let Ok(path) = String::from_utf8(session.index.workspace) {
                 *counts.entry(path.clone()).or_insert(0) += 1;
                 paths.insert(path);
@@ -321,10 +382,7 @@ impl<'a> SessionStore<'a> {
             ensure!(
                 is_launch
                     || record.is_some()
-                    || self
-                        .sessions()?
-                        .iter()
-                        .any(|session| session.index.workspace == self.workspace),
+                    || self.sessions()?.iter().any(|session| self.owns(session)),
                 "找不到项目。"
             );
             projects.update(self.workspace, ProjectStatus::Archived, generation);
@@ -356,7 +414,7 @@ impl<'a> SessionStore<'a> {
         let sessions: Vec<_> = self
             .sessions()?
             .into_iter()
-            .filter(|session| session.index.workspace == self.workspace)
+            .filter(|session| self.owns(session))
             .collect();
         ensure!(
             sessions.len() as u64 == expected_chats,
@@ -390,7 +448,10 @@ impl<'a> SessionStore<'a> {
         let store = DirStore::open(self.root.join(id))?;
         let conversation = rig_memory::load(&store, LOG)?;
         let identity = read_identity(&conversation).context("找不到已保存的会话。")?;
-        ensure!(identity.workspace == self.workspace, "找不到已保存的会话。");
+        ensure!(
+            identity.workspace == self.workspace && identity.independent == self.independent,
+            "找不到已保存的会话。"
+        );
         let turn_meta = read_turns(&conversation);
         let mut messages = Vec::new();
         let mut entries = conversation.entries();
@@ -465,8 +526,7 @@ impl<'a> SessionStore<'a> {
             ensure!(
                 sessions
                     .iter()
-                    .any(|session| session.id == saved.id
-                        && session.index.workspace == self.workspace),
+                    .any(|session| session.id == saved.id && self.owns(session)),
                 "已保存的会话已删除。请开始新的会话。"
             );
             let store = DirStore::open(self.root.join(&saved.id))?;
@@ -484,6 +544,7 @@ impl<'a> SessionStore<'a> {
                 let identity = Identity {
                     workspace: self.workspace.to_vec(),
                     title: title(&first.prompt),
+                    independent: self.independent,
                 };
                 conversation.add_aside(Aside::new(
                     IDENTITY,
@@ -593,6 +654,7 @@ impl<'a> SessionStore<'a> {
         };
         let index = SessionIndex {
             workspace: identity.workspace,
+            independent: identity.independent,
             order: turn.order,
             completed_at_ms: turn.completed_at_ms,
             log_bytes: self.log_bytes(id)?,
@@ -731,6 +793,7 @@ mod tests {
             SessionStore {
                 root: self.0.join(".yoke/sessions"),
                 workspace,
+                independent: false,
             }
         }
     }
@@ -752,6 +815,56 @@ mod tests {
             usage: None,
             completed_at_ms: None,
         }
+    }
+
+    #[test]
+    fn independent_chats_have_distinct_workspaces_and_no_project_entry() {
+        let scratch = Scratch::new();
+        let project = scratch.store(b"/project");
+        let root = &project.root;
+        let first = SessionStore::independent_directory_at(root, None).unwrap();
+        let second = SessionStore::independent_directory_at(root, None).unwrap();
+        assert_ne!(first, second);
+        assert!(!first.exists());
+        let mut chat = scratch.store(first.as_os_str().as_encoded_bytes());
+        chat.independent = true;
+        let chat_id = chat
+            .save(&mut Transcript {
+                messages: vec![exchange("Independent question", "Independent reply")],
+                ..Transcript::default()
+            })
+            .unwrap();
+        let project_id = project
+            .save(&mut Transcript {
+                messages: vec![exchange("Project question", "Project reply")],
+                ..Transcript::default()
+            })
+            .unwrap();
+
+        assert_eq!(
+            SessionStore::independent_directory_at(root, Some(&chat_id)).unwrap(),
+            first
+        );
+        assert!(SessionStore::independent_directory_at(root, Some(&project_id)).is_err());
+        assert!(project.load(&chat_id).is_err());
+        assert_eq!(
+            chat.load(&chat_id).unwrap().messages[0].prompt,
+            "Independent question"
+        );
+        let catalog = project.project_catalog(None).unwrap();
+        assert_eq!(catalog.active.len(), 1);
+        assert_eq!(catalog.active[0].path, "/project");
+        let recent = project.list_recent().unwrap();
+        assert!(
+            recent
+                .iter()
+                .any(|entry| entry.id == chat_id && entry.project.is_none())
+        );
+        assert!(
+            recent
+                .iter()
+                .any(|entry| entry.id == project_id && entry.project.is_some())
+        );
     }
 
     #[test]
@@ -1100,8 +1213,9 @@ mod tests {
         for (session, (id, prompt, workspace)) in recent.iter().zip(expected) {
             assert_eq!(session.id, id);
             assert_eq!(session.title, prompt);
-            assert_eq!(session.project.path.as_bytes(), workspace);
-            let store = scratch.store(session.project.path.as_bytes());
+            let project = session.project.as_ref().unwrap();
+            assert_eq!(project.path.as_bytes(), workspace);
+            let store = scratch.store(project.path.as_bytes());
             assert_eq!(store.load(&session.id).unwrap().messages[0].prompt, prompt);
         }
 
@@ -1110,7 +1224,7 @@ mod tests {
         assert_eq!(first.save(&mut reopened).unwrap(), older_id);
         let updated = second.list_recent().unwrap();
         assert_eq!(updated[0].id, older_id);
-        assert_eq!(updated[0].project.name, "first");
+        assert_eq!(updated[0].project.as_ref().unwrap().name, "first");
         assert!(second.load(&updated[0].id).is_err());
         assert_eq!(second.list().unwrap().len(), 6);
     }
