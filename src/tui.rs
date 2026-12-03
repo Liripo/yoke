@@ -26,7 +26,11 @@ use ratatui::crossterm::{
     },
     execute,
 };
-use ratatui::{buffer::Buffer, layout::Rect, style::Modifier};
+use ratatui::{
+    buffer::{Buffer, Cell, CellDiffOption},
+    layout::Rect,
+    style::{Color, Modifier},
+};
 use terminal_colorsaurus::{QueryOptions, ThemeMode, color_palette};
 
 pub fn run() -> Result<()> {
@@ -218,6 +222,52 @@ impl NativeComponent for ComposerBackground {
     }
 }
 
+fn expand_copied_selection(buffer: &mut Buffer, monochrome: bool) {
+    let area = buffer.area;
+    let width = usize::from(area.width);
+    if width == 0 {
+        return;
+    }
+    let selected_background = |cell: &Cell| {
+        (cell.modifier.contains(Modifier::REVERSED)
+            && !(monochrome && cell.modifier.contains(Modifier::UNDERLINED)))
+        .then_some(cell.fg)
+    };
+    let mut padding = Vec::new();
+    for (index, cell) in buffer.content.iter().enumerate() {
+        if cell.symbol() != " "
+            || cell.diff_option == CellDiffOption::Skip
+            || cell.modifier.contains(Modifier::REVERSED)
+        {
+            continue;
+        }
+        let column = index % width;
+        let neighbors = [
+            (column != 0).then(|| index - 1),
+            (column + 1 < width).then(|| index + 1),
+            index.checked_sub(width),
+            Some(index + width),
+        ];
+        if let Some(color) = neighbors
+            .into_iter()
+            .flatten()
+            .filter_map(|index| buffer.content.get(index))
+            .find_map(selected_background)
+        {
+            padding.push((index, color));
+        }
+    }
+    // Apply after finding the edges so the padding cannot extend itself.
+    for (index, color) in padding {
+        let cell = &mut buffer.content[index];
+        if color == Color::Reset {
+            cell.modifier.insert(Modifier::REVERSED);
+        } else {
+            cell.bg = color;
+        }
+    }
+}
+
 fn run_terminal(
     mut surface: AppView,
     clipboard: &TerminalClipboard,
@@ -252,18 +302,7 @@ fn run_terminal(
                 if copy_flash_until.is_some() {
                     terminal.draw(|frame| {
                         surface.render(frame, frame.area());
-                        for cell in &mut frame.buffer_mut().content {
-                            // NSH uses reverse plus underline for focus in monochrome.
-                            let focus = monochrome && cell.modifier.contains(Modifier::UNDERLINED);
-                            if cell.modifier.contains(Modifier::REVERSED)
-                                && !focus
-                                && cell.symbol() != " "
-                            {
-                                // Draw bold glyphs on their original background during the flash.
-                                cell.modifier.remove(Modifier::REVERSED | Modifier::DIM);
-                                cell.modifier.insert(Modifier::BOLD);
-                            }
-                        }
+                        expand_copied_selection(frame.buffer_mut(), monochrome);
                     })?;
                 } else {
                     surface.draw_terminal(&mut terminal)?;

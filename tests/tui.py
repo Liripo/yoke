@@ -81,6 +81,15 @@ class Terminal:
             time.sleep(0.1)
         raise RuntimeError(f"expected {text!r} in the terminal and {requests} model requests")
 
+    def expect_clipboard(self, text):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            copied = self.run("show-buffer")
+            if copied == text:
+                return
+            time.sleep(0.05)
+        raise RuntimeError(f"expected {text!r} on the clipboard, found {copied!r}")
+
     def expect_ready(self, *, requests=0):
         return self.expect("› 输入消息", absent=("Esc 中断", "需要批准", "正在中断"), requests=requests)
 
@@ -224,16 +233,31 @@ def exercise_mouse_selection(terminal, cli, endpoint):
         terminal.run("set-option", "-s", "set-clipboard", "on")
         terminal.expect("输入消息")
         before = len(cli.requests)
-        terminal.submit("Select part of the reply")
+        prompt = "Select part of the reply"
+        terminal.submit(prompt)
         terminal.expect(f"Yoke\n{REPLY}", requests=before + 1, timeout=25)
         screen = terminal.run("capture-pane", "-p")
+        lines = screen.splitlines()
+        index = next(i for i, line in enumerate(lines) if prompt in line)
+        require(not lines[index + 1].strip(), "expected space after the prompt")
+        column = lines[index].index(prompt) + 1
+        before_copy = terminal.run("capture-pane", "-ep").splitlines()[index + 1]
+        terminal.run("set-buffer", "--", "before selection")
+        terminal.drag(index + 1, column, column + len(prompt))
+        terminal.expect_clipboard(prompt)
+        flash = terminal.run("capture-pane", "-ep").splitlines()[index + 1]
+        require(flash != before_copy, "copy did not extend the selection background into the padding")
+        deadline = time.monotonic() + 2
+        while terminal.run("capture-pane", "-ep").splitlines()[index + 1] != before_copy:
+            require(time.monotonic() < deadline, "the copy highlight did not return to its original size")
+            time.sleep(0.025)
         require(not re.search(r"(?m)^\s*你\s*$", screen), "the prompt has a visible speaker label")
         row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if REPLY in line)
         start = line.index(REPLY) + 1
         end = start + 6
         terminal.drag(row, start, end)
         deadline = time.monotonic() + 5
-        while not terminal.run("list-buffers", "-F", "#{buffer_sample}") and time.monotonic() < deadline:
+        while terminal.run("show-buffer") == prompt and time.monotonic() < deadline:
             time.sleep(0.05)
         copied = terminal.run("show-buffer")
         require(copied.startswith(REPLY[:3]) and copied != REPLY, f"unexpected drag selection: {copied!r}")
