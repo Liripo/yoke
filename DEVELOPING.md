@@ -45,7 +45,7 @@ cargo build --locked --release --features gui --bin yoke-desktop
 bash scripts/package-macos.sh gui target/release/yoke-desktop
 ```
 
-以 Apple Silicon 上的 `0.1.0` 为例，解压 `yoke-cli-0.1.0-aarch64-apple-darwin.tar.gz` 后运行 `./yoke`。安装桌面版时，双击 `Yoke_0.1.0_aarch64.dmg`，把 `Yoke.app` 拖到同一窗口里的「应用程序」。
+以 Apple Silicon 上的 `0.2.0` 为例，解压 `yoke-cli-0.2.0-aarch64-apple-darwin.tar.gz` 后运行 `./yoke`。安装桌面版时，双击 `Yoke_0.2.0_aarch64.dmg`，把 `Yoke.app` 拖到同一窗口里的「应用程序」。
 
 在使用 glibc 的 Linux x86_64 上打包 CLI。
 
@@ -54,7 +54,7 @@ cargo build --locked --release --bin yoke
 bash scripts/package-cli.sh target/release/yoke
 ```
 
-以 `0.1.0` 为例，解压 `yoke-cli-0.1.0-x86_64-unknown-linux-gnu.tar.gz` 后运行 `./yoke`。
+以 `0.2.0` 为例，解压 `yoke-cli-0.2.0-x86_64-unknown-linux-gnu.tar.gz` 后运行 `./yoke`。
 
 在 Windows x64 上打包 CLI 和桌面版。
 
@@ -73,8 +73,8 @@ PR 在 macOS arm64 和 Windows x64 上构建并测试 CLI/TUI 和桌面版。Ubu
 在包含 [工作流](.github/workflows/ci.yml) 的提交上创建版本标签，再推送该标签。
 
 ```sh
-git tag v0.1.0
-git push origin refs/tags/v0.1.0
+git tag v0.2.0
+git push origin refs/tags/v0.2.0
 ```
 
 推送 `v*` 标签后，Actions 构建 macOS arm64、Windows x64 的 CLI 和桌面版，以及 Linux x86_64 CLI。发布任务校验所有压缩包和 macOS 磁盘映像的 SHA-256，再将产物和校验文件上传到同一个 GitHub Release。macOS 桌面应用目前使用临时签名，Developer ID 签名和 Apple 公证需要发布证书。
