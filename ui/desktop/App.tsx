@@ -681,7 +681,7 @@ function Chat() {
         const { reply } = result;
         messages.update((items) => [...items, {
           prompt: displayPrompt, reply, reasoning: result.reasoning, tools: result.tools,
-          context: result.context, usage: result.usage,
+          trace: result.trace, context: result.context, usage: result.usage,
         }]);
         if (result.sessionId) activeId.set(result.sessionId);
         warning.set(result.warning ?? "");

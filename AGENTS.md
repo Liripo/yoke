@@ -13,10 +13,10 @@ Yoke 的权限语义以本地 Codex 为准。修改权限时，对照 Codex 的�
 | 命令行 | [src/main.rs](src/main.rs) | `yoke exec` 执行一轮，接受位置参数或管道输入。stdout 留给回复，`--json` 成功时只写一个 JSON 对象。诊断和 `--verbose` 进度走 stderr，执行失败返回非零退出码。 |
 | 交互界面 | [ui/App.tsx](ui/App.tsx)、[ui/desktop/App.tsx](ui/desktop/App.tsx)、[DESIGN.md](DESIGN.md) | 无参数的 `yoke` 打开 NSH TUI。`yoke-desktop` 通过 `gui` feature 启动 GPUI Kit，使用 NSH 的 GPUI 后端渲染桌面 TSX。两个界面通过 `yoke/native` 的 `Conversation` 发送消息和处理审批，凭据留在 Rust。 |
 | 多轮会话 | [src/conversation.rs](src/conversation.rs)、[src/conversation/sessions.rs](src/conversation/sessions.rs) | 续聊保留本轮模型消息和工具结果。切换模型或权限、取消当前轮、打开已保存会话后，用已完成的对话重建上下文。`Conversation` 在创建时绑定项目实际路径。`rig-memory` 将已完成的提问、回复和思考内容写入 JSONL，项目权限由 Rust 校验。 |
-| 技能 | [src/skills.rs](src/skills.rs) | 项目 `.agents/skills`、个人 `~/.yoke/skills`、个人 `~/.agents/skills` 按优先级排列。`/skills` 在本地列出目录，显式选中的技能以 `SKILL.md` 正文参与一轮模型请求。 |
+| 技能 | [src/skills.rs](src/skills.rs) | 项目 `.agents/skills`、个人 `~/.yoke/skills`、个人 `~/.agents/skills` 按优先级排列。`/skills` 列出并管理技能，禁用状态按路径保存。发送包含 `$技能名` 的消息时，已启用技能的 `SKILL.md` 正文参与本轮请求。 |
 | Provider 和凭据 | [src/config.rs](src/config.rs) | `--provider` 优先于配置中的 `provider`。选中命名 Provider 后，从该条目取地址和凭据，`--model` 可以覆盖它的模型。只有未选择 Provider 时才走顶层配置和 `OPENAI_*` 默认值。 |
 | 模型与工具调用 | [src/agent.rs](src/agent.rs) | Rig 发起 Responses 流式请求，Yoke 按权限执行 `function_call`，再用对应的 ID 回传工具结果。 |
-| 权限和审批 | [src/permissions.rs](src/permissions.rs)、[src/conversation/approvals.rs](src/conversation/approvals.rs) | `exec` 默认 `read-only`。TUI 默认权限取决于目录信任和 Git 项目检测。Ask for approval 与 Approve for me 共用工作区沙箱，分别由用户和模型处理审批。新增命令批准保存为用户级规则，按执行权限和命令匹配。旧规则按原目录生效。工作区文件操作使用目录句柄限制路径并检查硬链接。 |
+| 权限和审批 | [src/permissions.rs](src/permissions.rs)、[src/conversation/approvals.rs](src/conversation/approvals.rs) | `exec` 默认 `read-only`。TUI 默认权限取决于目录信任和 Git 项目检测。Ask for approval 与 Approve for me 共用工作区沙箱，分别由用户和模型处理审批。命令批准按项目目录、执行权限和命令匹配。旧版按目录保存的规则仍按原目录生效。旧版全局规则停止生效。工作区文件操作使用目录句柄限制路径并检查硬链接。 |
 
 ## 排查执行问题
 
@@ -25,7 +25,12 @@ Yoke 的权限语义以本地 Codex 为准。修改权限时，对照 Codex 的�
 
 ## 验证改动
 
+在当前项目目录运行验证，复用 `target/` 缓存。用临时 `HOME` 隔离测试配置。
+
 改 TSX 时使用 `nsh.json` 声明版本的 NSH CLI，运行 `nsh check`，再按[开发命令](DEVELOPING.md)构建并实跑对应界面。
+
+- 新增 `yoke/native` Rust 导出时，为导出项写 `///` 文档注释。NSH 会把注释写入生成的 TypeScript 声明。
+- TSX 使用自定义主题类时，在 `nsh.json` 的 `theme.cssVars` 中声明对应 token，并与运行时主题的亮色和暗色定义保持一致。构建时检查是否出现 `unknown class` 或 `without a doc comment` 警告。
 
 改 Rust 代码时运行 `cargo fmt --all -- --check` 和 `cargo check --locked`。验证运行行为时执行一次 `cargo build --locked --bin yoke`，同一轮用例复用生成的二进制。
 
@@ -33,4 +38,4 @@ Yoke 的权限语义以本地 Codex 为准。修改权限时，对照 Codex 的�
 
 改动 TUI 命令、补全、会话或技能后，构建二进制并运行 `python3 tests/tui.py`。用例需要 tmux 和 curl，Linux 上的 shell 审批用例还需要 Bubblewrap。用例会核对屏幕、Responses 请求和文件结果。
 
-使用验证脚本创建的临时用户目录、测试凭据和本地 Responses 端点。不要用个人配置或真实 DeepSeek 做冒烟测试。用例和证据文件的说明见[验证指南](.agents/skills/verify/SKILL.md)。
+使用验证脚本提供的测试凭据和本地 Responses 端点。不要用个人配置或真实 DeepSeek 做冒烟测试。用例和证据文件的说明见[验证指南](.agents/skills/verify/SKILL.md)。

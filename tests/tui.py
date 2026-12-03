@@ -57,6 +57,12 @@ class Terminal:
     def drag(self, row, start, end):
         self.type(f"\x1b[<0;{start};{row}M\x1b[<32;{end};{row}M\x1b[<0;{end};{row}m")
 
+    def click_text(self, text):
+        screen = self.expect(text)
+        row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if text in line)
+        column = line.index(text) + 1
+        self.type(f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
+
     def key(self, key):
         self.run("send-keys", key)
 
@@ -238,17 +244,18 @@ def exercise_mouse_selection(terminal, cli, endpoint):
         terminal.expect(f"Yoke\n{REPLY}", requests=before + 1, timeout=25)
         screen = terminal.run("capture-pane", "-p")
         lines = screen.splitlines()
-        index = next(i for i, line in enumerate(lines) if prompt in line)
-        require(not lines[index + 1].strip(), "expected space after the prompt")
+        index = next(i for i, line in enumerate(lines) if f"› {prompt}" in line)
+        require(not lines[index - 1].strip() and not lines[index + 1].strip(),
+                "the user message is missing its vertical padding")
         column = lines[index].index(prompt) + 1
-        before_copy = terminal.run("capture-pane", "-ep").splitlines()[index + 1]
+        before_copy = terminal.run("capture-pane", "-ep").splitlines()[index - 1]
         terminal.run("set-buffer", "--", "before selection")
         terminal.drag(index + 1, column, column + len(prompt))
         terminal.expect_clipboard(prompt)
-        flash = terminal.run("capture-pane", "-ep").splitlines()[index + 1]
+        flash = terminal.run("capture-pane", "-ep").splitlines()[index - 1]
         require(flash != before_copy, "copy did not extend the selection background into the padding")
         deadline = time.monotonic() + 2
-        while terminal.run("capture-pane", "-ep").splitlines()[index + 1] != before_copy:
+        while terminal.run("capture-pane", "-ep").splitlines()[index - 1] != before_copy:
             require(time.monotonic() < deadline, "the copy highlight did not return to its original size")
             time.sleep(0.025)
         require(not re.search(r"(?m)^\s*你\s*$", screen), "the prompt has a visible speaker label")
@@ -274,12 +281,19 @@ def exercise_mouse_selection(terminal, cli, endpoint):
         lines = terminal.expect(f"{model_id} · medium").splitlines()
         column = lines[-1].index(model_id) + 1
         terminal.drag(len(lines), column, column + len(model_id))
-        deadline = time.monotonic() + 5
-        while (footer_copy := terminal.run("show-buffer")) != model_id and time.monotonic() < deadline:
-            time.sleep(0.05)
-        require(footer_copy == model_id, f"unexpected footer selection: {footer_copy!r}")
+        terminal.expect_clipboard(model_id)
         terminal.paste("!")
         terminal.expect(f"› 中文x{copied}后续!")
+
+        terminal.key("C-u")
+        terminal.expect_ready()
+        terminal.type("Draft for copying")
+        lines = terminal.expect("› Draft for copying").splitlines()
+        row, line = next((row, line) for row, line in enumerate(lines, 1) if "Draft for copying" in line)
+        column = line.index("Draft") + 1
+        terminal.drag(row, column, column + len("Draft"))
+        terminal.expect_clipboard("Draft")
+        terminal.key("End")
         require(len(cli.requests) == before + 1, "restoring focus submitted the draft")
         exit_terminal(terminal)
     finally:
@@ -328,10 +342,11 @@ def exercise_approval_modes(tmux, binary, root):
             require("exited" not in cli.requests[-1]["tool_results"], "the shell did not enforce the configured restrictions")
 
             terminal.submit("/effort")
-            terminal.expect("› 中  当前", absent="由服务决定")
+            terminal.expect("› medium  当前", absent="由服务决定")
             terminal.key("Down")
-            terminal.expect("› 高")
+            terminal.expect("› high")
             terminal.key("Enter")
+            terminal.expect("思考深度：high")
             terminal.expect("legacy-model · high")
 
             for decision, prompt, content in (
@@ -343,6 +358,7 @@ def exercise_approval_modes(tmux, binary, root):
                 cli.tool_call = {"name": "file_write", "arguments": {"path": "../ask-outside.txt", "content": content}}
                 terminal.submit(prompt)
                 terminal.expect("需要批准 · file_write", requests=before + 1)
+                terminal.expect("等待你批准 · Esc 收起")
                 terminal.expect(str(outside.resolve()))
                 terminal.expect("› [Y] 批准一次", absent="[A] 以后允许")
                 if decision == "interrupt":
@@ -360,19 +376,40 @@ def exercise_approval_modes(tmux, binary, root):
                 else:
                     require(not outside.exists(), "outside file was written before approval")
                     if decision == "deny":
+                        terminal.key("Escape")
+                        terminal.expect("审批待确认 · Enter 返回")
+                        terminal.submit("/permissions")
+                        terminal.expect("› Ask for approval", absent="选择工具权限")
+                        terminal.key("Up")
+                        terminal.expect("› Read Only")
+                        terminal.key("Enter")
+                        terminal.expect("权限：Read Only · 下一轮生效")
+                        require(len(cli.requests) == before + 1 and not outside.exists(),
+                                "setting the next permission resolved the current approval")
+                        terminal.type("Follow up with a read-only turn")
+                        terminal.expect("› Follow up with a read-only turn")
+                        terminal.key("Enter")
+                        terminal.expect("› [Y] 批准一次")
                         terminal.key("Down")
                         terminal.expect("› [N] 不同意")
                         terminal.key("Enter")
                     else:
                         terminal.key("y")
                     terminal.expect(REPLY, requests=before + 2)
-                    terminal.expect_ready()
                     if decision == "deny":
                         require(not outside.exists(), "rejecting did not stop the outside write")
+                        terminal.expect("› Follow up with a read-only turn", absent="需要批准 · file_write", requests=before + 2)
+                        cli.tool_call = {"name": "file_write", "arguments": {"path": "read-only-marker", "content": "fixture"}}
+                        terminal.key("Enter")
+                        terminal.expect("需要批准 · file_write", requests=before + 3)
+                        require(not (cli.cwd / "read-only-marker").exists(), "the next turn ignored Read Only")
+                        terminal.key("n")
+                        terminal.expect_ready(requests=before + 4)
                         terminal.submit("/effort auto")
                         terminal.expect("用法：/effort [low|medium|high]")
                         terminal.expect("legacy-model · high")
                     else:
+                        terminal.expect_ready()
                         require(outside.read_text() == "approved", "approving did not write the outside file")
 
             terminal.run("send-keys", "-N", str(len("Cancel another outside write")), "BSpace")
@@ -409,7 +446,10 @@ def exercise_escalation(terminal, cli):
         config.write(f"\n[[projects.{project_key}.command_approvals]]\n"
                      'scope = "full-access"\nprefix = ["touch", "../legacy-approval.txt"]\n')
     original_config = cli.config.read_text(encoding="utf-8")
-    original_rules = (f"[[projects.{project_key}.command_approvals]]\n"
+    project_rule_header = f"[[projects.{project_key}.command_approvals]]"
+    legacy_global_rule = ('[[command_approvals]]\n'
+                          'scope = "full-access"\nprefix = ["touch", "../legacy-global-rule.txt"]\n')
+    original_rules = (legacy_global_rule + f"\n{project_rule_header}\n"
                       'scope = "full-access"\nprefix = ["touch", "../legacy-rules-file.txt"]\n')
     rules_path.parent.mkdir()
     rules_path.write_text(original_rules, encoding="utf-8")
@@ -420,6 +460,14 @@ def exercise_escalation(terminal, cli):
         terminal.submit(f"Use the project approval previously saved for {name}")
         terminal.expect_ready(requests=before + 2)
         require((cli.cwd.parent / name).is_file(), f"the existing approval stopped working for {name}")
+
+    before = len(cli.requests)
+    cli.tool_call = {"name": "shell", "arguments": {**arguments, "command": "touch ../legacy-global-rule.txt"}}
+    terminal.submit("Require approval despite a legacy global rule")
+    terminal.expect("› [Y] 批准一次", requests=before + 1)
+    terminal.key("n")
+    terminal.expect_ready(requests=before + 2)
+    require(not (cli.cwd.parent / "legacy-global-rule.txt").exists(), "the old global rule still granted approval")
 
     expected = None
     for prompt, choice, value in (
@@ -435,7 +483,7 @@ def exercise_escalation(terminal, cli):
             terminal.expect("在沙箱外运行，使用 Yoke 进程的文件与网络权限", requests=before + 1)
             terminal.expect(arguments["justification"])
             terminal.expect("› [Y] 批准一次")
-            terminal.expect("[A] 以后允许以 cp seed.txt 开头的命令（所有项目）")
+            terminal.expect("[A] 以后允许以 cp seed.txt 开头的命令（仅当前项目）")
             require((outside.read_text(encoding="utf-8") if outside.exists() else None) == expected,
                     "the escalation modified the file before approval")
             terminal.key(choice)
@@ -448,8 +496,10 @@ def exercise_escalation(terminal, cli):
         if choice in ("n", "Enter"):
             require(rules_path.read_text(encoding="utf-8") == original_rules, "decline or approve once rewrote the rules")
     rules = rules_path.read_text(encoding="utf-8")
-    require("[[command_approvals]]" in rules and rules.count('prefix = ["cp", "seed.txt"]') == 1,
-            "the reusable prefix was not saved once in the rules file")
+    require(legacy_global_rule in rules, "saving a project approval removed the old global record")
+    require(f'{project_rule_header}\nscope = "full-access"\nprefix = ["cp", "seed.txt"]' in rules
+            and rules.count('prefix = ["cp", "seed.txt"]') == 1,
+            "the reusable prefix was not saved once under the current project")
     require(cli.config.read_text(encoding="utf-8") == original_config, "an approval rewrote config.toml")
 
     terminal.submit("/new")
@@ -464,6 +514,22 @@ def exercise_escalation(terminal, cli):
     terminal.expect_ready(requests=before + 2)
     require((cli.cwd.parent / "prefix-reused.txt").read_text(encoding="utf-8") == "x",
             "the persisted argument prefix did not cover a similar command")
+
+    subprocess.run(["git", "init", "--quiet", "--template="], cwd=cli.cwd, env=cli.env, check=True, timeout=5)
+    git_arguments = {**arguments, "prefix_rule": ["git", "status"], "justification": "Verify the status prefix approval."}
+    before = len(cli.requests)
+    cli.tool_call = {"name": "shell", "arguments": {**git_arguments, "command": "git status --short"}}
+    terminal.submit("Remember the git status prefix")
+    terminal.expect("[A] 以后允许以 git status 开头的命令（仅当前项目）", requests=before + 1)
+    terminal.key("a")
+    terminal.expect_ready(requests=before + 2)
+    require("?? seed.txt" in cli.requests[-1]["tool_results"], "git status did not report the fixture file")
+
+    before = len(cli.requests)
+    cli.tool_call = {"name": "shell", "arguments": {**git_arguments, "command": "git status --porcelain"}}
+    terminal.submit("Reuse the git status prefix with another flag")
+    terminal.expect_ready(requests=before + 2)
+    require("?? seed.txt" in cli.requests[-1]["tool_results"], "git status did not reuse the saved prefix")
 
     before = len(cli.requests)
     cli.tool_call = {"name": "shell", "arguments": {
@@ -481,18 +547,19 @@ def exercise_escalation(terminal, cli):
     terminal.expect_ready(requests=before + 2)
     require(not (cli.cwd.parent / "scope-check.txt").exists(), "a saved prefix granted an unsolicited escalation")
 
-    for prompt, command, exact in (
-        ("An unapproved command after && still needs approval", "cp seed.txt ../chain-blocked.txt && touch changed.txt", False),
-        ("A partial argument match still needs approval", "cp seed.txt.other ../shell-escalation.txt", False),
-        ("A redirection needs an exact script approval", command + " > changed.txt", True),
-        ("A substitution still needs approval", "cp seed.txt ../shell-escalation.txt$(touch changed.txt)", False),
+    for prompt, command, reusable in (
+        ("An unapproved command after && still needs approval", "cp seed.txt ../chain-blocked.txt && touch changed.txt",
+         "以后允许以 touch changed.txt 开头的命令"),
+        ("A partial argument match still needs approval", "cp seed.txt.other ../shell-escalation.txt", None),
+        ("A redirection needs an exact script approval", command + " > changed.txt", "以后允许这条完整命令"),
+        ("A substitution still needs approval", "cp seed.txt ../shell-escalation.txt$(touch changed.txt)", None),
     ):
         before = len(cli.requests)
         cli.tool_call = {"name": "shell", "arguments": {**arguments, "command": command}}
         terminal.submit(prompt)
-        terminal.expect("› [Y] 批准一次", absent="[A] 以后允许以" if exact else "[A] 以后允许", requests=before + 1)
-        if exact:
-            terminal.expect("[A] 以后允许这条完整命令")
+        terminal.expect("› [Y] 批准一次", absent="[A] 以后允许" if reusable is None else None, requests=before + 1)
+        if reusable is not None:
+            terminal.expect(f"[A] {reusable}")
         terminal.key("Up")
         terminal.expect("› [N] 不同意")
         terminal.key("Enter")
@@ -507,7 +574,7 @@ def exercise_escalation(terminal, cli):
     before = len(cli.requests)
     cli.tool_call = {"name": "shell", "arguments": {**arguments, "command": exact}}
     terminal.submit("Approve this exact redirection and listing")
-    terminal.expect("[A] 以后允许这条完整命令", requests=before + 1)
+    terminal.expect("[A] 以后允许这条完整命令（仅当前项目）", requests=before + 1)
     require(not redirected.exists(), "the redirection ran before approval")
     terminal.key("a")
     terminal.expect_ready(requests=before + 2)
@@ -533,22 +600,26 @@ def exercise_escalation(terminal, cli):
     terminal.expect_ready(requests=before + 2)
     require(not (cli.cwd.parent / "b.txt").exists(), "the exact approval covered a changed path")
 
-    before = len(cli.requests)
-    cli.tool_call = {"name": "shell", "arguments": {
-        **arguments,
-        "command": "cp seed.txt ../chain-copy.txt && touch ../chain-marker.txt",
-        "prefix_rule": ["touch", "../chain-marker.txt"],
-    }}
-    terminal.submit("Approve only the missing prefix")
-    terminal.expect("[A] 以后允许以 touch ../chain-marker.txt 开头的命令", requests=before + 1)
-    terminal.key("a")
-    terminal.expect_ready(requests=before + 2)
+    chain = "touch ../chain-marker.txt && ls -l ../chain-marker.txt"
+    chain_marker = cli.cwd.parent / "chain-marker.txt"
+    for prefix in ("touch ../chain-marker.txt", "ls -l ../chain-marker.txt"):
+        before = len(cli.requests)
+        cli.tool_call = {"name": "shell", "arguments": {
+            **arguments, "command": chain, "prefix_rule": ["ls", "-l", "../chain-marker.txt"],
+        }}
+        terminal.submit(f"Remember the next unapproved segment: {prefix}")
+        terminal.expect(f"[A] 以后允许以 {prefix} 开头的命令（仅当前项目）", requests=before + 1)
+        require(not chain_marker.exists(), "the chain ran before every segment was approved for this invocation")
+        terminal.key("a")
+        terminal.expect_ready(requests=before + 2)
+        require(chain_marker.is_file(), "approving the first missing segment did not run the chain once")
+        chain_marker.unlink()
 
     before = len(cli.requests)
     cli.tool_call = {"name": "shell", "arguments": {
-        **arguments, "command": "cp seed.txt ../chain-reused.txt && touch ../chain-marker.txt",
+        **arguments, "command": f"cp seed.txt ../chain-reused.txt && {chain}",
     }}
-    terminal.submit("Reuse both approved prefixes")
+    terminal.submit("Reuse all approved prefixes")
     terminal.expect_ready(requests=before + 2)
     require((cli.cwd.parent / "chain-reused.txt").read_text(encoding="utf-8") == "x" and
             (cli.cwd.parent / "chain-marker.txt").is_file(), "the chain did not reuse both rules")
@@ -581,14 +652,20 @@ def exercise_escalation(terminal, cli):
     configure_project_trust(cli, cli.cwd, "trusted")
     terminal.start()
     terminal.expect("Ask for approval")
-    before = len(cli.requests)
-    cli.tool_call = {"name": "shell", "arguments": {
-        **arguments, "command": "cp seed.txt ../user-rule-reused.txt",
-    }}
-    terminal.submit("Use the user-level approval from another project")
-    terminal.expect_ready(requests=before + 2)
-    require((cli.cwd.parent / "user-rule-reused.txt").read_text(encoding="utf-8") == "second project",
-            "the user-level approval did not apply in another project")
+    redirected.write_text("preserve this content", encoding="utf-8")
+    for prompt, script in (
+        ("Require a new approval for the saved prefix", "cp seed.txt ../project-rule-check.txt"),
+        ("Require a new approval for the exact script", exact),
+    ):
+        before = len(cli.requests)
+        cli.tool_call = {"name": "shell", "arguments": {**arguments, "command": script}}
+        terminal.submit(prompt)
+        terminal.expect("› [Y] 批准一次", requests=before + 1)
+        terminal.key("n")
+        terminal.expect_ready(requests=before + 2)
+    require(not (cli.cwd.parent / "project-rule-check.txt").exists(), "the prefix approval leaked to another project")
+    require(redirected.read_text(encoding="utf-8") == "preserve this content",
+            "the exact approval leaked to another project")
 
     for name in legacy_files:
         marker = cli.cwd.parent / name
@@ -607,6 +684,7 @@ def exercise_model_review(tmux, binary, root):
     cli = VERIFY["Cli"](binary, root, [])
     terminal = Terminal(tmux, cli, root / "tmux.sock")
     responses = deque()
+    release_review = threading.Event()
     outside = cli.cwd.parent / "a.txt"
     raced = cli.cwd.parent / "race.txt"
     changed = cli.cwd.parent / "changed.txt"
@@ -644,10 +722,12 @@ def exercise_model_review(tmux, binary, root):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
+            if number == 2 and not request.get("tools"):
+                release_review.wait(timeout=15)
             payload = {"type": "response.completed", "sequence_number": 0, "response": response}
             self.wfile.write(f"event: response.completed\ndata: {json.dumps(payload)}\n\n".encode())
 
-    def turn(prompt, operation, verdict=None, *, verification=None):
+    def turn(prompt, operation, verdict=None, *, verification=None, observe_review=False):
         before = len(cli.requests)
         responses.append(operation)
         if verdict is not None:
@@ -656,6 +736,9 @@ def exercise_model_review(tmux, binary, root):
             responses.append(verification)
         responses.append(message(REPLY))
         terminal.submit(prompt)
+        if observe_review:
+            terminal.expect("正在自动审查 · Esc 中断", requests=before + 2)
+            release_review.set()
         terminal.expect_ready(requests=before + 2 + (verdict is not None) + (verification is not None))
         require(not responses, "the model did not receive the tool result")
         if verdict is not None:
@@ -681,7 +764,8 @@ def exercise_model_review(tmux, binary, root):
             terminal.expect("legacy-model · medium")
             terminal.submit("/permissions approve-for-me")
             terminal.expect("权限：Approve for me")
-            action = turn("Create ../a.txt with hello", call("file_write", path="../a.txt", content="hello"), allow)
+            action = turn("Create ../a.txt with hello",
+                          call("file_write", path="../a.txt", content="hello"), allow, observe_review=True)
             require(action == {"type": "external_file_create", "path": str(outside.resolve()), "content": "hello"},
                     f"wrong file operation reviewed: {action!r}")
             require(outside.read_text(encoding="utf-8") == "hello", "the approved file was not created")
@@ -761,6 +845,7 @@ def exercise_model_review(tmux, binary, root):
             print(terminal.screen)
             raise
         finally:
+            release_review.set()
             terminal.close()
             server.shutdown()
             worker.join()
@@ -776,6 +861,8 @@ def exercise(terminal, cli, endpoint):
     write_skill(yoke_skills, "personal", "Yoke user skill")
     write_skill(yoke_skills, "shared", "Overridden Yoke skill")
     write_skill(project_skills / "group", "shared", "Project skill", VERIFY["FILE_TEXT"])
+    for index in range(1, 5):
+        write_skill(project_skills, f"tui-sample-{index}", "Skill list fixture")
     cli.config.write_text('provider = "fixture-missing"\n', encoding="utf-8")
 
     terminal.start()
@@ -792,10 +879,11 @@ def exercise(terminal, cli, endpoint):
     terminal.expect("\n› " + draft + "\n")
     terminal.run("send-keys", "-N", str(len(draft)), "BSpace")
     check_empty_composer(terminal.expect("输入消息"), 1)
-    terminal.submit("/resume")
+    terminal.submit("/res")
     terminal.expect("当前目录没有可恢复的会话。")
+    terminal.expect("恢复会话")
     terminal.key("Escape")
-    terminal.expect_ready()
+    terminal.expect("› 输入消息", absent="当前目录没有可恢复的会话。")
     terminal.run("resize-window", "-x", "44", "-y", "15")
     terminal.submit("/permissions")
     screen = terminal.expect("› Ask for approval", absent="Ask for approval  当前")
@@ -821,6 +909,21 @@ def exercise(terminal, cli, endpoint):
     terminal.key("Down")
     terminal.expect("输入消息")
 
+    terminal.type("Clear this draft")
+    terminal.expect("› Clear this draft")
+    terminal.key("C-u")
+    terminal.expect("› 输入消息", absent="Clear this draft")
+
+    terminal.type("/mo")
+    terminal.expect("› /models")
+    terminal.key("Escape")
+    terminal.expect("\n› /mo\n", absent="› /models")
+    terminal.type("d")
+    terminal.expect("› /models")
+    terminal.key("Left")
+    terminal.key("C-u")
+    terminal.expect("› 输入消息", absent=("› /models", "› /mod"))
+
     terminal.type("/")
     terminal.expect("› /help")
     terminal.key("Down")
@@ -829,7 +932,7 @@ def exercise(terminal, cli, endpoint):
     terminal.expect("› /help")
     terminal.type("mo")
     terminal.expect("› /models")
-    terminal.key("Enter")
+    terminal.key("Tab")
     terminal.expect("\n› /models\n")
     terminal.submit("fixture-ui-model")
     terminal.expect("模型：fixture-ui-model")
@@ -837,13 +940,54 @@ def exercise(terminal, cli, endpoint):
     terminal.expect("\n/status\n模型：fixture-ui-model\n")
     terminal.submit("/__unknown")
     terminal.expect("未知命令 /__unknown")
-    terminal.submit("/help")
+    terminal.submit("/he")
     terminal.expect("/models  [ID]  查看或切换模型")
     terminal.submit("/skills")
-    screen = terminal.expect("shared  [.agents/skills]  Project skill")
-    require("global  [~/.agents/skills]  Shared user skill" in screen, "shared user skill missing")
-    require("personal  [~/.yoke/skills]  Yoke user skill" in screen, "Yoke user skill missing")
+    terminal.expect("› 列出技能")
+    terminal.key("Enter")
+    terminal.expect("选择技能")
+    screen = terminal.expect("Project skill · .agents/skills")
+    require("$tui-sample-4" in screen, "the skill list is still limited to four rows")
+    require("Shared user skill · ~/.agents/skills" in screen, "shared user skill missing")
+    require("Yoke user skill · ~/.yoke/skills" in screen, "Yoke user skill missing")
     require("Overridden" not in screen, "skill precedence is incorrect")
+    terminal.key("Escape")
+    terminal.expect("\n› $\n", absent="选择技能")
+    terminal.key("C-u")
+    terminal.expect("› 输入消息", absent="选择技能")
+
+    terminal.type("/ski")
+    terminal.expect("› /skills")
+    terminal.key("Tab")
+    terminal.expect("› 列出技能")
+    terminal.key("Down")
+    terminal.key("Enter")
+    terminal.expect("搜索技能")
+    terminal.type("personal")
+    terminal.expect("› [x] personal", absent="[x] global")
+    terminal.key("Space")
+    terminal.expect("› [ ] personal")
+    saved = cli.config.read_text(encoding="utf-8")
+    require("[[skills.config]]" in saved and "personal/SKILL.md" in saved, "skill state was not saved by path")
+    terminal.key("Escape")
+    terminal.expect("› 输入消息", absent="启用或禁用技能")
+    terminal.type("$pers")
+    terminal.expect("\n› $pers\n", absent="$personal")
+    terminal.run("send-keys", "-N", "5", "BSpace")
+    terminal.expect_ready()
+
+    terminal.submit("/skills")
+    terminal.expect("› 列出技能")
+    terminal.key("Down")
+    terminal.key("Enter")
+    terminal.expect("搜索技能")
+    terminal.type("personal")
+    terminal.expect("› [ ] personal")
+    terminal.key("Enter")
+    terminal.expect("› [x] personal")
+    require("[[skills.config]]" not in cli.config.read_text(encoding="utf-8"), "enabling the skill kept its override")
+    terminal.key("Escape")
+    terminal.expect("› 输入消息", absent="启用或禁用技能")
     require(not cli.requests, "a local command sent an inference request")
 
     terminal.submit(PROMPT)
@@ -868,12 +1012,13 @@ def exercise(terminal, cli, endpoint):
     terminal.key("Enter")
     terminal.expect("权限：Ask for approval")
     cli.tool_call = {"name": "file_write", "arguments": {"path": "allowed.txt", "content": "allowed"}}
-    terminal.type("/skills sh")
-    terminal.expect("› /skills shared")
-    terminal.key("Tab")
-    terminal.expect("\n› /skills shared\n")
-    terminal.submit("Write a fixture note")
-    terminal.expect("• 已完成 · file_write · allowed.txt", requests=4, timeout=25)
+    terminal.type("Write a $sh")
+    terminal.expect("› $shared")
+    terminal.key("Enter")
+    terminal.expect("\n› Write a $shared\n", requests=2)
+    require(len(cli.requests) == 2, "selecting a skill sent the prompt")
+    terminal.submit("fixture note")
+    terminal.expect("已写入 · allowed.txt", requests=4, timeout=25)
     terminal.expect(f"Yoke\n{REPLY}")
     request = cli.requests[2]
     VERIFY["check_route"](cli.requests[2:], "/legacy", "fixture-next-model", "legacy")
@@ -881,18 +1026,20 @@ def exercise(terminal, cli, endpoint):
     require(request["prompt_received"], "settings change lost the previous conversation")
     require((cli.cwd / "allowed.txt").read_text() == "allowed", "new permissions did not allow a workspace write")
 
+    rule = terminal.expect_ready().splitlines()[-2].strip()
     terminal.key("Up")
-    terminal.expect("\n› /skills shared Write a fixture note\n")
+    terminal.expect(f"{rule}\n› Write a $shared fixture note\n{rule}")
     terminal.key("Down")
     terminal.expect("输入消息")
     terminal.type("Summarize")
     terminal.expect("\n› Summarize\n")
     terminal.key("Up")
     terminal.submit(" the result")
-    terminal.expect(f"Summarize the result\n\nYoke\n{REPLY}", requests=5, timeout=25)
+    terminal.expect(f"› Summarize the result\n\n\nYoke\n{REPLY}", requests=5, timeout=25)
     require(cli.requests[4]["fixture_read"], "the next turn lost the skill turn's context")
+    terminal.expect_ready(requests=5)
     terminal.key("Up")
-    terminal.expect("\n› Summarize the result\n")
+    terminal.expect(f"{rule}\n› Summarize the result\n{rule}")
     terminal.key("Down")
     terminal.expect("输入消息")
 
@@ -909,7 +1056,7 @@ def exercise(terminal, cli, endpoint):
     cli.tool_call = {"name": "shell", "arguments": {"command": command, "timeout_secs": 10}}
     before = len(cli.requests)
     terminal.submit("Create the sandbox marker")
-    terminal.expect(f"• 已完成 · shell · touch {marker}", requests=before + 2, timeout=25)
+    terminal.expect(f"已运行 · touch {marker}", requests=before + 2, timeout=25)
     terminal.expect_ready()
     result = (cli.requests[-1]["tool_results"] or "").lower()
     require((cli.cwd / marker).exists(), f"the sandboxed command did not reach execution: {result}")
@@ -928,7 +1075,7 @@ def exercise(terminal, cli, endpoint):
     terminal.key("Escape")
     terminal.expect("审批待确认 · Enter 返回")
     terminal.key("Escape")
-    terminal.expect("• 已中断 · shell · touch cancelled-marker", timeout=8)
+    terminal.expect("已中断 · touch cancelled-marker", timeout=8)
     terminal.expect(f"\n› {interrupted}\n")
     terminal.key("Up")
     terminal.expect("\n› Create the sandbox marker\n")
@@ -944,11 +1091,18 @@ def exercise(terminal, cli, endpoint):
     terminal.submit("/permissions read-only")
     terminal.expect("权限：Read Only")
     terminal.submit("/resume")
-    screen = terminal.expect(f"› {PROMPT}")
+    terminal.expect("搜索会话标题或 ID")
+    screen = terminal.expect(PROMPT)
     match = re.search(r"\b[0-9a-f]{32}\b", screen)
     require(match is not None, "resume picker did not show the saved session ID")
+    terminal.type("nonexistent session title")
+    terminal.expect("没有匹配的会话", absent=PROMPT)
+    terminal.key("Escape")
+    terminal.expect("搜索会话标题或 ID")
+    terminal.type(match[0][:12])
+    terminal.expect(PROMPT)
     terminal.key("Enter")
-    screen = terminal.expect("• 已中断 · shell · touch cancelled-marker")
+    screen = terminal.expect("已中断 · touch cancelled-marker")
     require("Workspace" in screen.splitlines()[-1], "resume did not apply the folder's default permissions")
     require(interrupted in screen and REPLY in screen and len(cli.requests) == before,
             "resume lost an earlier task or called the model")
@@ -958,7 +1112,7 @@ def exercise(terminal, cli, endpoint):
     screen = terminal.expect("Workspace", absent="权限：Read Only")
     require("legacy-model" in screen.splitlines()[-1], "resume did not show the current model in the footer")
     terminal.submit("Continue the earlier conversation")
-    terminal.expect(f"Continue the earlier conversation\n\nYoke\n{REPLY}", requests=before + 1, timeout=25)
+    terminal.expect(f"› Continue the earlier conversation\n\n\nYoke\n{REPLY}", requests=before + 1, timeout=25)
     require(cli.requests[before]["prompt_received"], "the resumed conversation did not send its saved context")
     VERIFY["check_route"](cli.requests[before:], "/legacy", "legacy-model", "legacy")
     terminal.submit("/new")
@@ -972,24 +1126,34 @@ def exercise(terminal, cli, endpoint):
 def select_model(terminal, cli, endpoint):
     cli.legacy_config(endpoint)
     model = "shared-fixture-model"
+    extra_models = [f"fixture-chat-{index:02}" for index in range(30)]
     keys = VERIFY["KEYS"]
     with cli.config.open("a", encoding="utf-8") as config:
         for provider, credential in (("alpha", "default"), ("beta", "selected")):
+            models = [model]
+            if provider == "alpha":
+                models += ["gpt-image-1", "doubao-seedance-1-0-pro", *extra_models]
             config.write(
                 f'\n[providers.{provider}]\n'
                 f'base_url = "{endpoint}/{provider}"\n'
-                f'models = ["{model}"]\n'
+                f'models = {json.dumps(models)}\n'
                 f'api_key = "{keys[credential]}"\n'
             )
 
     terminal.start()
     terminal.expect("输入消息")
     terminal.submit("/models")
-    terminal.expect("› 默认模型 · legacy-model  当前")
-    terminal.key("Down")
-    terminal.expect(f"› {model} · alpha")
-    terminal.key("Down")
-    terminal.expect(f"› {model} · beta")
+    terminal.expect("搜索模型或提供商", absent=("顶层配置", "获取模型 ·"))
+    terminal.expect("fixture-chat-08", absent=("默认模型 ·", "gpt-image-1", "doubao-seedance-1-0-pro"))
+    terminal.key("PageDown")
+    terminal.key("PageDown")
+    terminal.expect("fixture-chat-29")
+    terminal.type("seedance")
+    terminal.expect("没有匹配的模型", absent=model)
+    terminal.key("Escape")
+    terminal.expect("搜索模型或提供商")
+    terminal.type("BETA")
+    terminal.expect(model, absent="fixture-chat-08")
     terminal.key("Enter")
     terminal.expect(f"模型：{model} · beta")
     terminal.expect(f"{model} · medium")
@@ -1000,32 +1164,54 @@ def select_model(terminal, cli, endpoint):
     VERIFY["check_route"](cli.requests[before:], "/beta", model, "selected")
 
     terminal.submit("/models")
-    terminal.expect(f"› {model} · beta  当前")
-    terminal.key("Up")
-    terminal.key("Up")
-    terminal.expect("› 默认模型 · legacy-model")
+    screen = terminal.expect("搜索模型或提供商")
+    require(any(model in line and "beta" in line and "当前" in line for line in screen.splitlines()),
+            "the selected model's row did not show its provider and current marker")
+    terminal.type("legacy-model")
+    screen = terminal.expect("默认", absent="fixture-chat-08")
+    require(any("legacy-model" in line and "默认" in line for line in screen.splitlines()),
+            "the default marker was missing from the configured model's row")
     terminal.key("Enter")
     terminal.expect("模型：legacy-model")
+    terminal.submit("/models")
+    terminal.expect("搜索模型或提供商")
+    terminal.key("Escape")
+    terminal.expect("输入消息", absent="选择模型")
     exit_terminal(terminal)
 
 
 def exercise_reasoning(terminal, cli, endpoint):
     cli.legacy_config(endpoint)
     text = VERIFY["REASONING_TEXT"]
-    prompt = "Show the reasoning before the reply"
+    prompt = f"Check {VERIFY['FILE_TEXT']}"
     gate = threading.Event()
     cli.reasoning = text
     cli.reasoning_gate = gate
+    cli.reported_effort = "extra_high"
     cli.reply_text = f"{REPLY} `fixture.rs`"
+    stale_write = cli.cwd / "superseded-tool.txt"
+    cli.tool_call = {"name": "file_write", "arguments": {"path": stale_write.name, "content": "fixture"}}
     try:
         terminal.start()
         terminal.expect("输入消息")
         terminal.submit(prompt)
         terminal.expect(text, absent=REPLY, timeout=8)
+        before = len(cli.requests)
+        cli.reasoning_gate = None
+        terminal.type(VERIFY["PROMPT"])
+        terminal.expect(f"› {VERIFY['PROMPT']}")
+        terminal.key("Enter")
+        terminal.expect(f"Yoke\n{REPLY} fixture.rs", requests=before + 1, timeout=8)
+        require(not gate.is_set(), "the first stream finished before the follow-up")
+        require(len(cli.requests) == before + 1 and cli.requests[-1]["prompt_received"]
+                and cli.requests[-1]["fixture_read"], "the next request omitted the original prompt or follow-up")
         gate.set()
-        terminal.expect(f"Yoke\n{REPLY} fixture.rs", timeout=12)
+        terminal.expect_ready(requests=before + 1)
+        require(not stale_write.exists(), "a superseded model request ran a tool")
         terminal.expect("会话 14 token")
         terminal.submit("/status")
+        terminal.expect("思考深度：extra_high")
+        terminal.expect("思考设置：medium")
         terminal.expect("会话用量：14 token")
         terminal.expect("输入 10 token")
         terminal.expect("输出 4 token")
@@ -1057,18 +1243,299 @@ def exercise_reasoning(terminal, cli, endpoint):
         terminal.submit("/effort high")
         terminal.expect("legacy-model · high")
         terminal.submit("/resume")
-        terminal.expect(f"› {prompt}")
+        terminal.expect("搜索会话标题或 ID")
+        screen = terminal.expect(prompt)
+        require(any(prompt in line and re.search(r"(?:今天|昨天) \d{2}:\d{2}", line) for line in screen.splitlines()),
+                "resume picker did not show the session's activity time")
         terminal.key("Enter")
         terminal.expect(f"思考\n{text}")
         terminal.expect(f"Yoke\n{REPLY} fixture.rs")
         terminal.expect("会话 14 token")
         terminal.expect("legacy-model · medium")
+        terminal.expect(VERIFY["PROMPT"])
+        cli.reasoning = None
+        before = len(cli.requests)
+        terminal.submit("Confirm the restored context")
+        terminal.expect_ready(requests=before + 1)
+        require(cli.requests[-1]["prompt_received"] and cli.requests[-1]["fixture_read"],
+                "restoring a session omitted its follow-up input")
         exit_terminal(terminal)
     finally:
         gate.set()
         cli.reasoning = None
         cli.reasoning_gate = None
+        cli.reported_effort = None
         cli.reply_text = REPLY
+
+
+def exercise_turn_trace(tmux, binary, root):
+    root.mkdir()
+    cli = VERIFY["Cli"](binary, root, [])
+    terminal = Terminal(tmux, cli, root / "tmux.sock")
+    cli.env["SSH_CONNECTION"] = "127.0.0.1 12345 127.0.0.1 22"
+    prompt = "Show the work in order"
+    preparing = "I will run the first check."
+    checking = "Now I will read the result file."
+    complete = "Both checks are complete."
+    command = "sh trace.sh"
+    result_file = "trace-result.txt"
+    result_text = "result file contents"
+    reasoning_lines = [f"Trace reasoning line {index}" for index in range(1, 7)]
+    reasoning_text = "\n".join(reasoning_lines)
+    output_lines = [f"trace output {index:02}" for index in range(1, 20)]
+    script = "while [ ! -f trace-release ]; do sleep 0.1; done\n"
+    script += "".join(f"printf '%s\\n' '{line}'\n" for line in output_lines)
+    (cli.cwd / "trace.sh").write_text(script, encoding="utf-8")
+    (cli.cwd / result_file).write_text(result_text, encoding="utf-8")
+    release_text = threading.Event()
+    release_followup = threading.Event()
+    followup_last_line = "The response reached its end."
+    followup = "\n\n".join([f"Follow-up result {index}" for index in range(20)] + [followup_last_line])
+    responses = (
+        (preparing, {"name": "shell", "arguments": {"command": command, "timeout_secs": 20}}),
+        (checking, {"name": "file_read", "arguments": {"path": result_file}}),
+        (complete, None),
+        (followup, None),
+    )
+
+    class TraceResponses(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            index = len(cli.requests)
+            cli.requests.append(request)
+            if index >= len(responses):
+                self.send_error(400, "unexpected request")
+                return
+            message, call = responses[index]
+            output_item = {
+                "id": f"trace_msg_{index}", "type": "message", "role": "assistant",
+                "status": "completed", "content": [{"type": "output_text", "text": message,
+                                                    "annotations": [], "logprobs": []}],
+            }
+            if index == 0:
+                output_item["phase"] = "commentary"
+            output = [output_item]
+            events = [
+                ("response.output_item.added", {
+                    "output_index": 0, "item": {**output_item, "status": "in_progress", "content": []},
+                }),
+                ("response.output_text.delta", {
+                    "output_index": 0, "item_id": output_item["id"], "content_index": 0, "delta": message,
+                }),
+                ("response.output_item.done", {"output_index": 0, "item": output_item}),
+            ]
+            if index == 0:
+                reason = {
+                    "type": "reasoning", "id": "trace_reasoning", "status": "completed",
+                    "content": [{"type": "reasoning_text", "text": reasoning_text}],
+                }
+                output.append(reason)
+                events.extend([
+                    ("response.output_item.added", {
+                        "output_index": 1, "item": {**reason, "status": "in_progress", "content": []},
+                    }),
+                    ("response.reasoning_text.delta", {
+                        "output_index": 1, "item_id": reason["id"], "content_index": 0, "delta": reasoning_text,
+                    }),
+                    ("response.output_item.done", {"output_index": 1, "item": reason}),
+                ])
+            if call:
+                item = {
+                    "type": "function_call", "id": f"trace_fc_{index}", "call_id": f"trace_call_{index}",
+                    "status": "completed", "name": call["name"], "arguments": json.dumps(call["arguments"]),
+                }
+                events.append(("response.output_item.done", {"output_index": len(output), "item": item}))
+                output.append(item)
+            response = {
+                "id": f"trace_resp_{index}", "object": "response", "created_at": 0,
+                "status": "completed", "model": request["model"], "tools": [], "output": output,
+            }
+            events.append(("response.completed", {"response": response}))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                if index == 3:
+                    release_followup.wait(timeout=15)
+                for sequence, (event, data) in enumerate(events):
+                    payload = {"type": event, "sequence_number": sequence, **data}
+                    self.wfile.write(f"event: {event}\ndata: {json.dumps(payload)}\n\n".encode())
+                    if index == 0 and event == "response.output_text.delta":
+                        self.wfile.flush()
+                        release_text.wait(timeout=15)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+    def check_trace(screen):
+        items = (prompt, preparing, reasoning_lines[0], f"已运行 · {command}", checking, result_file, complete)
+        positions = [screen.find(item) for item in items]
+        require(min(positions) >= 0 and positions == sorted(positions), f"turn trace was out of order: {positions}")
+        require(screen.count(command) == 1, "the completed tool was added as a duplicate row")
+        require(reasoning_lines[-1] not in screen and "展开思考" in screen, "long reasoning was not collapsed")
+        preview = screen[positions[3]:positions[4]]
+        visible_lines = sum(line in preview for line in output_lines)
+        require(0 < visible_lines < len(output_lines), "tool output did not appear as a short preview")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), TraceResponses) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            cli.legacy_config(f"http://127.0.0.1:{server.server_port}")
+            terminal.start()
+            terminal.run("resize-window", "-x", "108", "-y", "55")
+            terminal.expect_ready()
+            terminal.submit("/permissions full-access")
+            terminal.expect("权限：Full Access")
+            terminal.submit(prompt)
+            terminal.expect(preparing, absent=(command, complete), requests=1, timeout=8)
+            release_text.set()
+            screen = terminal.expect(command, absent=complete)
+            require(preparing in screen, "starting the tool cleared the streamed progress message")
+            require(any("正在运行" in line and command in line for line in screen.splitlines()),
+                    "the active command did not have a running tool row")
+            (cli.cwd / "trace-release").touch()
+            screen = terminal.expect(complete, requests=3)
+            check_trace(screen)
+            terminal.expect_ready()
+            terminal.key("C-t")
+            terminal.expect("+ 展开思考", absent=("Ctrl+T", "回到最新", reasoning_lines[-1]))
+            terminal.click_text("+ 展开思考")
+            terminal.expect(reasoning_lines[-1], absent=output_lines[9])
+            terminal.click_text(f"+ 展开 {len(output_lines) - 2} 行")
+            screen = terminal.expect(output_lines[9])
+            require(all(line in screen for line in output_lines), "expanding the tool omitted stored output")
+            require(all(line in screen for line in reasoning_lines), "expanding reasoning omitted stored text")
+            exit_terminal(terminal)
+            terminal.close()
+
+            terminal.start()
+            terminal.run("set-option", "-s", "set-clipboard", "on")
+            terminal.run("resize-window", "-x", "108", "-y", "55")
+            terminal.expect_ready()
+            terminal.submit("/resume")
+            terminal.expect("搜索会话标题或 ID")
+            terminal.expect(prompt)
+            terminal.key("Enter")
+            check_trace(terminal.expect(complete))
+            require(len(cli.requests) == 3, "replaying a turn contacted the provider")
+
+            terminal.click_text("+ 展开思考")
+            terminal.click_text(f"+ 展开 {len(output_lines) - 2} 行")
+            terminal.run("resize-window", "-x", "108", "-y", "18")
+            terminal.submit("Run another check")
+            terminal.expect("Esc 中断", requests=4)
+            terminal.type("\x1b[<64;25;8M" * 24)
+            screen = terminal.expect(preparing)
+            row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1)
+                             if preparing in line)
+            column = line.index(preparing) + 1
+            terminal.drag(row, column, column + 8)
+            deadline = time.monotonic() + 5
+            while not terminal.run("list-buffers", "-F", "#{buffer_sample}") and time.monotonic() < deadline:
+                time.sleep(0.05)
+            require(preparing.startswith(terminal.run("show-buffer")), "copy lost the anchored selection")
+
+            release_followup.set()
+            screen = terminal.expect(preparing, absent=("Esc 中断", followup_last_line))
+            require(preparing in screen.splitlines()[row - 1], "new output moved the reading position")
+            terminal.click_text("↓ 回到最新")
+            terminal.expect(followup_last_line, absent="回到最新")
+            terminal.key("PageUp")
+            screen = terminal.expect("↓ 回到最新", absent=followup_last_line)
+            check_empty_composer(screen, 1)
+            lines = [line.strip() for line in screen.splitlines()]
+            composer_row = lines.index("› 输入消息")
+            require(lines[composer_row - 2] == "↓ 回到最新", "the jump button is not above the top border")
+            terminal.key("PageDown")
+            screen = terminal.expect(followup_last_line, absent="回到最新")
+            check_empty_composer(screen, 1)
+            terminal.type("x")
+            terminal.expect("› x")
+            terminal.key("BSpace")
+            terminal.submit("/status")
+            terminal.expect("思考深度：medium", absent="回到最新")
+            exit_terminal(terminal)
+        except Exception:
+            print(terminal.screen)
+            raise
+        finally:
+            release_text.set()
+            release_followup.set()
+            (cli.cwd / "trace-release").touch()
+            terminal.close()
+            server.shutdown()
+            worker.join()
+
+
+def exercise_linked_skills(tmux, binary, root):
+    root.mkdir()
+    cli = VERIFY["Cli"](binary, root, [])
+    terminal = Terminal(tmux, cli, root / "tmux.sock")
+    home = Path(cli.env["HOME"])
+    skill_root = home / ".agents/skills"
+    write_skill(skill_root, "babeldoc-trans", "User translation skill", VERIFY["FILE_TEXT"])
+    write_skill(cli.cwd / ".agents/skills", "babeldoc-trans", "Project override", "Project-only instructions")
+    skill = skill_root / "babeldoc-trans/SKILL.md"
+    reference = skill.parent / "references/usage.md"
+    reference.parent.mkdir()
+    reference_text = "Reference from the linked user skill"
+    reference.write_text(reference_text, encoding="utf-8")
+    outside = root / "outside.txt"
+    outside.write_text("Outside skill directory", encoding="utf-8")
+    link = reference.with_name("escape.md")
+    link.symlink_to(outside)
+    mention = f"[$translation]({skill.resolve()}) Use the linked skill and $babeldoc-trans for this task."
+
+    try:
+        with VERIFY["responses_server"](cli.requests, cli) as endpoint:
+            cli.legacy_config(endpoint)
+            terminal.start()
+            terminal.expect_ready()
+            cli.tool_call = {
+                "name": "list",
+                "arguments": {"path": "~/.agents/skills/babeldoc-trans/references/"},
+            }
+            terminal.submit(mention)
+            terminal.expect_ready(requests=2)
+            require(cli.requests[0]["fixture_read"], "the link did not select the user skill by path")
+            require("usage.md" in cli.requests[-1]["tool_results"], "the skill's references could not be listed")
+
+            cli.tool_call = {
+                "name": "file_read",
+                "arguments": {"path": "~/.agents/skills/babeldoc-trans/references/usage.md"},
+            }
+            terminal.submit("Read the installed skill's usage guide")
+            terminal.expect_ready(requests=4)
+            require(reference_text in cli.requests[-1]["tool_results"], "the skill's reference file could not be read")
+
+            command = f"ls -l {shlex.quote(str(reference.parent))} 2>&1; wc -l {shlex.quote(str(reference))} 2>&1"
+            cli.tool_call = {"name": "shell", "arguments": {"command": command}}
+            terminal.submit("Test recovery from a shell command that reads skill references")
+            terminal.expect_ready(requests=6)
+            require("use list for directory entries and file_read for text" in cli.requests[-1]["tool_results"],
+                    "a failed shell lookup did not explain the skill tools")
+
+            cli.tool_call = {"name": "file_read", "arguments": {"path": str(link)}}
+            terminal.submit("Check that the skill cannot read a link outside its directory")
+            terminal.expect_ready(requests=8)
+            require("Links and special files are blocked" in cli.requests[-1]["tool_results"],
+                    "the skill reader followed a symlink")
+
+            terminal.submit(f"[$babeldoc-trans]({skill.with_name('missing') / 'SKILL.md'})")
+            terminal.expect("找不到链接指向的技能", requests=8)
+            require(len(cli.requests) == 8, "an invalid skill link fell back to a same-named skill")
+
+            result, requests = cli.run("linked skill in exec", "exec", mention)
+            require(result.returncode == 0 and requests[0]["fixture_read"],
+                    "yoke exec did not load the linked skill")
+    except Exception:
+        print(terminal.screen)
+        raise
+    finally:
+        terminal.close()
 
 
 def cancel_waiting_response(terminal, cli):
@@ -1123,7 +1590,8 @@ def cancel_waiting_response(terminal, cli):
             terminal.start()
             terminal.expect_ready()
             terminal.submit("/resume")
-            terminal.expect(f"› {prompt}")
+            terminal.expect("搜索会话标题或 ID")
+            terminal.expect(prompt)
             terminal.key("Enter")
             terminal.expect("已中断")
             terminal.expect(reasoning)
@@ -1156,21 +1624,47 @@ def exercise_hot_reload(terminal, cli):
     entry.write_text(source, encoding="utf-8")
 
     terminal.start("run", "ui/App.tsx", "--target", "tui", "--port", "0")
+    terminal.run("set-option", "-s", "set-clipboard", "on")
     terminal.expect("输入消息", timeout=1800)
+    composer = next(line for line in terminal.run("capture-pane", "-ep").splitlines() if "输入消息" in line)
+    band = r"\x1b\[(?:7|4;7|7;4|48;(?:5;\d+|2;\d+;\d+;\d+)|4[0-7]|10[0-7])m"
+    require(not re.search(band, composer.split("›", 1)[1]), "the focused composer has a separate background")
+    terminal.type("/res")
+    terminal.expect("› /resume")
+    terminal.key("Tab")
+    terminal.expect("\n› /resume\n", absent="当前目录没有可恢复的会话。")
+    terminal.key("Enter")
+    terminal.expect("当前目录没有可恢复的会话。")
+    terminal.key("Escape")
+    terminal.expect("› 输入消息", absent="当前目录没有可恢复的会话。")
     terminal.submit("/status")
-    terminal.expect("模型：模型未就绪")
-    terminal.type("Draft during reload")
-    terminal.expect("› Draft during reload")
+    screen = terminal.expect("模型：模型未就绪")
+    row, line = next((row, line) for row, line in enumerate(screen.splitlines(), 1) if line.strip() == "/status")
+    column = line.index("/status") + 1
+    terminal.type(f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
+    terminal.type("Draft")
+    terminal.expect("› Draft")
+    terminal.drag(row, column, column + len("/status"))
+    terminal.type(" during")
+    terminal.expect("› Draft during")
+    terminal.run("set-buffer", "--", "before selection")
+    terminal.drag(row, column, column + len("/status"))
+    terminal.expect_clipboard("/status")
+    terminal.key("C-v")
+    terminal.expect("› Draft during/status")
+    terminal.type(" reload")
+    draft = "Draft during/status reload"
+    terminal.expect(f"› {draft}")
 
     updated = source.replace('text-composer-prompt">›</Text>', 'text-composer-prompt">#</Text>')
     entry.write_text(updated, encoding="utf-8")
-    screen = terminal.expect("# Draft during reload")
+    screen = terminal.expect(f"# {draft}")
     require("模型：模型未就绪" in screen, "hot reload cleared the transcript")
 
     entry.write_text("const = ;", encoding="utf-8")
     terminal.expect("Development error")
     entry.write_text(updated, encoding="utf-8")
-    terminal.expect("# Draft during reload", absent="Development error")
+    terminal.expect(f"# {draft}", absent="Development error")
     exit_terminal(terminal)
 
 
@@ -1252,12 +1746,14 @@ def main():
         try:
             if args.dev:
                 exercise_hot_reload(terminal, cli)
-                print("PASS TUI hot reload preserves the draft and transcript and recovers from a build error")
+                print("PASS NSH TUI composer colors, focus after clicking and selecting, clipboard, and hot reload")
                 return
             exercise_terminal_defaults(tmux, binary, root / "terminal-defaults")
             exercise_approval_modes(tmux, binary, root / "approvals")
             exercise_model_review(tmux, binary, root / "model-review")
             exercise_persistent_prompt_history(tmux, binary, root / "prompt-history")
+            exercise_turn_trace(tmux, binary, root / "turn-trace")
+            exercise_linked_skills(tmux, binary, root / "linked-skills")
             with VERIFY["responses_server"](cli.requests, cli) as endpoint:
                 exercise_clipboard(terminal, cli, endpoint)
                 terminal.close()
@@ -1276,7 +1772,7 @@ def main():
             raise
         finally:
             terminal.close()
-    print("PASS TUI clipboard, mouse selection, composer focus, tool status, completion, history, model routing, skills, approval modes, permissions, interruption, effort, token usage, and JSONL resume")
+    print("PASS TUI clipboard, mouse selection, composer focus, ordered turn trace, tool status, completion, history, model routing, skills, approval modes, permissions, interruption, effort, token usage, and JSONL resume")
 
 
 if __name__ == "__main__":

@@ -77,6 +77,8 @@ def responses_server(requests, cli):
                 "status": "completed", "model": model, "tools": [],
                 "output": [item], "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14},
             }
+            if cli.reported_effort is not None:
+                response["reasoning"] = {"effort": cli.reported_effort}
             if cli.reasoning:
                 reasoning_id = f"rs_{sequence}"
                 reasoning = {
@@ -127,6 +129,7 @@ class Cli:
         self.tool_call = None
         self.reasoning = None
         self.reasoning_gate = None
+        self.reported_effort = None
         self.reply_text = REPLY
         user_dir = scratch / "home"
         self.config = user_dir / ".yoke/config.toml"

@@ -110,6 +110,31 @@ impl WorkspaceFiles {
         })
     }
 
+    pub(super) fn skill_scope(root: PathBuf, relative: &Path) -> io::Result<(Self, PathBuf)> {
+        for part in relative.components() {
+            let Component::Normal(name) = part else {
+                return Err(denied("Path is outside the skill directory."));
+            };
+            check_external_name(name)?;
+        }
+        let path = root.join(relative);
+        let directory = open_resolved_directory(&root, |name| {
+            if valid_name(name) {
+                Ok(())
+            } else {
+                Err(denied("Invalid skill directory name."))
+            }
+        })?;
+        Ok((
+            Self {
+                root,
+                directory: Some(directory),
+                scope: Permissions::ReadOnly,
+            },
+            path,
+        ))
+    }
+
     fn full(&self) -> bool {
         self.scope == Permissions::FullAccess
     }
@@ -272,6 +297,13 @@ fn check_external_name(name: &OsStr) -> io::Result<()> {
 }
 
 fn open_external_directory(path: &Path) -> io::Result<Dir> {
+    open_resolved_directory(path, check_external_name)
+}
+
+fn open_resolved_directory(
+    path: &Path,
+    check_name: impl Fn(&OsStr) -> io::Result<()>,
+) -> io::Result<Dir> {
     let anchor: PathBuf = path
         .components()
         .take_while(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
@@ -285,7 +317,7 @@ fn open_external_directory(path: &Path) -> io::Result<Dir> {
         let Component::Normal(name) = part else {
             return Err(denied("Expected a resolved directory."));
         };
-        check_external_name(name)?;
+        check_name(name)?;
         directory = directory.open_dir_nofollow(name)?;
     }
     Ok(directory)

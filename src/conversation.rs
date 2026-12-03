@@ -4,6 +4,7 @@ mod file_picker;
 mod model_cache;
 mod prompt_history;
 mod sessions;
+pub(crate) mod turn_input;
 mod usage;
 
 use std::{
@@ -23,7 +24,10 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, Attachment, ReasoningEffort, ToolActivity, TurnObserver, TurnUpdate};
+use crate::agent::{
+    Agent, Attachment, ReasoningEffort, ToolActivity, ToolStage, TraceItem, TraceKind,
+    TurnObserver, TurnUpdate,
+};
 use crate::config::{
     ModelCatalog, ProviderSettings, TerminalProject, config_path, config_revision,
     load_agent_config, load_draft_model_listing_config, load_model_catalog, load_provider_config,
@@ -39,6 +43,7 @@ use sessions::{
     Exchange, OpenedSession, ProjectCatalog, RecentSession, SessionStore, SessionSummary,
     Transcript,
 };
+use turn_input::{FollowUp, TurnInput};
 use usage::{TurnUsage, UsageDay};
 
 static TERMINAL_EXIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -66,6 +71,7 @@ struct Prompt {
     skill: Option<String>,
     attachments: Vec<String>,
     updates: mpsc::UnboundedSender<TurnUpdate>,
+    input: Arc<TurnInput>,
 }
 
 #[derive(JsObject)]
@@ -117,6 +123,7 @@ struct InferredReply {
     tools: Vec<ToolActivity>,
     context: Option<ContextUsage>,
     usage: Option<TurnUsage>,
+    follow_ups: Vec<String>,
 }
 
 #[derive(Default, JsObject)]
@@ -128,6 +135,7 @@ pub struct TurnResult {
     #[prop(skip_none)]
     pub reported_effort: Option<String>,
     pub tools: Vec<ToolActivity>,
+    pub trace: Vec<TraceItem>,
     #[prop(skip_none)]
     pub warning: Option<String>,
     #[prop(skip_none)]
@@ -167,6 +175,7 @@ pub struct Conversation {
 
 #[class]
 impl Conversation {
+    /// Start a conversation bound to the supplied directory, or to the launch directory.
     pub fn new(directory: Option<String>, adding: Option<bool>) -> Result<Self, String> {
         let explicit = directory.is_some();
         let directory = match directory {
@@ -205,14 +214,17 @@ impl Conversation {
         })
     }
 
+    /// Return the project that owns this conversation.
     pub fn project(&self) -> Project {
         Project::for_directory(&self.directory)
     }
 
+    /// Ask the packaged terminal frontend to exit its event loop.
     pub fn request_terminal_exit() {
         TERMINAL_EXIT_REQUESTED.store(true, Ordering::Relaxed);
     }
 
+    /// Resolve initial terminal permissions and identify any folder that needs a trust decision.
     pub fn terminal_permissions(&self) -> Result<TerminalPermissions, String> {
         let project = terminal_project(&self.directory).map_err(|error| error.to_string())?;
         let (mode, review_folder) = match project {
@@ -231,6 +243,7 @@ impl Conversation {
         })
     }
 
+    /// Save trust for the pending project if its directory still matches the request.
     pub fn trust_terminal_project(&self, directory: String) -> Result<(), String> {
         let trust = || -> Result<()> {
             match terminal_project(&self.directory)? {
@@ -244,6 +257,7 @@ impl Conversation {
         trust().map_err(|error| format!("保存目录信任失败。{error:#}"))
     }
 
+    /// Load the project catalog, including archived projects.
     pub async fn list_projects(this: Instance<Self>) -> Result<ProjectCatalog, String> {
         let task = this.with(|conversation| {
             let directory = conversation.directory.clone();
@@ -258,6 +272,7 @@ impl Conversation {
             .map_err(|err| format!("无法读取项目列表。{err:#}"))
     }
 
+    /// Archive or restore a project at an absolute path.
     pub async fn set_project_archived(
         this: Instance<Self>,
         path: String,
@@ -280,6 +295,7 @@ impl Conversation {
             .map_err(|err| format!("无法更改项目归档状态。{err:#}"))
     }
 
+    /// Permanently remove an archived project only if the reviewed chat count and generation still match.
     pub async fn delete_archived_project(
         this: Instance<Self>,
         path: String,
@@ -302,6 +318,7 @@ impl Conversation {
             .map_err(|err| format!("无法永久删除项目。{err:#}"))
     }
 
+    /// List recent saved conversations across projects.
     pub async fn list_recent_sessions(this: Instance<Self>) -> Result<Vec<RecentSession>, String> {
         let task = this.with(|conversation| {
             let directory = conversation.directory.clone();
@@ -313,6 +330,7 @@ impl Conversation {
             .map_err(|err| format!("无法读取最近会话。{err:#}"))
     }
 
+    /// Open a native folder picker, starting in the conversation directory.
     pub async fn select_project_folder(this: Instance<Self>) -> Result<Option<String>, String> {
         let directory = this.with(|conversation| conversation.directory.clone());
         Ok(
@@ -322,10 +340,12 @@ impl Conversation {
         )
     }
 
+    /// Show the project directory in the system file manager.
     pub async fn open_project_folder(directory: String) -> Result<(), String> {
         file_picker::open_folder(directory).await
     }
 
+    /// Open the existing user configuration in the system's default app.
     pub async fn open_config_file() -> Result<(), String> {
         let path = config_path().ok_or("找不到用户主目录。")?;
         if !path.is_file() {
@@ -334,6 +354,7 @@ impl Conversation {
         nsh_core::element::open_path(path).await
     }
 
+    /// Group saved token usage into the day intervals defined by the caller's timestamps.
     pub async fn usage_by_day(
         this: Instance<Self>,
         boundaries: Vec<u64>,
@@ -350,6 +371,7 @@ impl Conversation {
             .map_err(|err| format!("无法读取用量统计。{err:#}"))
     }
 
+    /// Open the native file picker and return the selected attachment paths and names.
     pub async fn select_attachment_files(
         this: Instance<Self>,
     ) -> Result<Vec<AttachmentFile>, String> {
@@ -375,14 +397,22 @@ impl Conversation {
             .map(|config| config.model)
     }
 
+    /// Load locally known model choices and keep the currently selected model available.
     pub fn model_catalog() -> Result<ModelCatalog, String> {
-        load_model_catalog().map_err(|err| format!("{err:#}"))
+        let mut catalog = load_model_catalog().map_err(|err| format!("{err:#}"))?;
+        catalog.models.retain(|option| {
+            catalog.current.as_ref() == Some(option)
+                || !model_cache::is_specialized_model(&option.model)
+        });
+        Ok(catalog)
     }
 
+    /// Load the provider settings exposed to the settings screen.
     pub fn provider_settings() -> Result<ProviderSettings, String> {
         load_provider_settings().map_err(|err| format!("{err:#}"))
     }
 
+    /// Create or update a provider, optionally selecting it as the default.
     pub fn save_provider(
         name: String,
         base_url: String,
@@ -404,10 +434,12 @@ impl Conversation {
         .map_err(|err| format!("{err:#}"))
     }
 
+    /// Set the default model and its provider for future conversations.
     pub fn save_default_model(provider: String, model: String) -> Result<ProviderSettings, String> {
         save_default_model(&provider, &model).map_err(|err| format!("{err:#}"))
     }
 
+    /// List available model IDs using the endpoint and credentials from the provider settings form.
     pub async fn fetch_provider_models(
         this: Instance<Self>,
         base_url: String,
@@ -429,6 +461,7 @@ impl Conversation {
         task.await.map_err(|_| "无法获取模型列表。".to_owned())?
     }
 
+    /// Discover models for the requested provider scope, optionally bypassing the cache.
     pub async fn fetch_models(
         this: Instance<Self>,
         provider: Option<String>,
@@ -441,26 +474,35 @@ impl Conversation {
         task.await.map_err(|_| "无法获取模型列表。".into())
     }
 
+    /// Return the current process directory formatted for terminal display.
     pub fn working_directory() -> String {
         env::current_dir()
             .map(|cwd| crate::config::display_path(&cwd))
             .unwrap_or_default()
     }
 
+    /// Load recent prompts from the shared input history, oldest first.
     pub fn prompt_history() -> Result<Vec<String>, String> {
         prompt_history::load().map_err(|error| format!("无法读取输入历史。{error:#}"))
     }
 
+    /// Record a submitted prompt and return the updated input history.
     pub fn remember_prompt(prompt: String) -> Result<Vec<String>, String> {
         prompt_history::remember(prompt).map_err(|error| format!("无法保存输入历史。{error:#}"))
     }
 
-    pub fn list_skills() -> Result<Vec<SkillSummary>, String> {
-        env::current_dir()
-            .map(|cwd| skills::list(&cwd))
-            .map_err(|err| format!("{err:#}"))
+    /// List the skills visible from this conversation's project.
+    pub fn list_skills(&self) -> Result<Vec<SkillSummary>, String> {
+        skills::list(&self.directory).map_err(|err| format!("无法读取技能。{err:#}"))
     }
 
+    /// Persist the enabled state of the skill at the supplied catalog path.
+    pub fn set_skill_enabled(&self, path: String, enabled: bool) -> Result<(), String> {
+        skills::set_enabled(&self.directory, &path, enabled)
+            .map_err(|err| format!("无法保存技能状态。{err:#}"))
+    }
+
+    /// Answer a pending tool approval, optionally allowing the proposed command prefix.
     pub fn resolve_approval(&self, id: String, approved: bool, for_prefix: Option<bool>) -> bool {
         let decision = match (approved, for_prefix.unwrap_or(false)) {
             (true, false) => ApprovalDecision::ApproveOnce,
@@ -471,10 +513,30 @@ impl Conversation {
         self.approvals.resolve(&id, decision)
     }
 
+    /// Cancel the active turn and report whether there was a turn to cancel.
     pub fn interrupt(&self) -> bool {
         self.approvals.interrupt()
     }
 
+    /// Submit a follow-up to the active turn with its current model and permissions.
+    pub fn steer(
+        &self,
+        text: String,
+        skill: Option<String>,
+        display: Option<String>,
+    ) -> Result<bool, String> {
+        if text.trim().is_empty() {
+            return Err("请输入消息。".into());
+        }
+        let expanded = skills::expand_prompt(&self.directory, skill.as_deref(), &text)
+            .map_err(|err| format!("{err:#}"))?;
+        Ok(self.approvals.steer(FollowUp {
+            text: expanded,
+            display: display.unwrap_or(text),
+        }))
+    }
+
+    /// List saved conversations for the current project.
     pub async fn list_sessions(this: Instance<Self>) -> Result<Vec<SessionSummary>, String> {
         let requests = this.with(|conversation| conversation.requests.clone());
         let (reply, result) = oneshot::channel();
@@ -488,6 +550,7 @@ impl Conversation {
             .map_err(|err| format!("无法读取会话列表。{err:#}"))
     }
 
+    /// Restore a saved conversation by ID or start a new one when no ID is supplied.
     pub async fn open_session(
         this: Instance<Self>,
         id: Option<String>,
@@ -513,6 +576,7 @@ impl Conversation {
             .map_err(|err| format!("无法打开会话。{err:#}"))
     }
 
+    /// Run a conversation turn and deliver approval requests and progress to the supplied callbacks.
     pub async fn send(
         this: Instance<Self>,
         prompt: String,
@@ -526,6 +590,7 @@ impl Conversation {
         attachments: Option<Vec<String>>,
         on_reasoning: Option<Callback<String>>,
         on_tool: Option<Callback<ToolActivity>>,
+        on_trace: Option<Callback<TraceItem>>,
     ) -> Result<TurnResult, String> {
         if prompt.trim().is_empty() {
             return Err("请输入消息。".into());
@@ -535,7 +600,7 @@ impl Conversation {
             Some("low") => Some(ReasoningEffort::Low),
             Some("medium") => Some(ReasoningEffort::Medium),
             Some("high") => Some(ReasoningEffort::High),
-            _ => return Err("推理深度必须为低、中或高。".into()),
+            _ => return Err("思考深度必须为 low、medium 或 high。".into()),
         };
         let settings = Settings {
             model: (!model.is_empty()).then_some(model),
@@ -545,12 +610,14 @@ impl Conversation {
             config_revision: config_revision(),
         };
         let (updates, mut turn_events) = mpsc::unbounded_channel();
+        let input = Arc::new(TurnInput::default());
         let prompt = Prompt {
             display: display_prompt.unwrap_or_else(|| prompt.clone()),
             text: prompt,
             skill,
             attachments: attachments.unwrap_or_default(),
             updates,
+            input: input.clone(),
         };
         let (requests, approvals) = this.with(|conversation| {
             (
@@ -559,7 +626,7 @@ impl Conversation {
             )
         });
         let cancellation = CancellationToken::new();
-        let (activity, mut events) = approvals.begin_turn(cancellation.clone())?;
+        let (activity, mut events) = approvals.begin_turn(cancellation.clone(), input)?;
         let (reply, mut result) = oneshot::channel();
         requests
             .send(Request::Send {
@@ -594,6 +661,11 @@ impl Conversation {
                                 callback.post(tool);
                             }
                         }
+                        TurnUpdate::Trace(item) => {
+                            if let Some(callback) = &on_trace {
+                                callback.post(item);
+                            }
+                        }
                     }
                 },
             }
@@ -626,15 +698,21 @@ struct Session {
 
 impl Session {
     fn restore(transcript: Transcript) -> Self {
-        let history = transcript
-            .messages
-            .iter()
-            .filter_map(|exchange| {
-                let reply = exchange.reply.as_ref()?;
-                Some((exchange.prompt.clone(), reply.clone()))
-            })
-            .flat_map(|(prompt, reply)| [("user".into(), prompt), ("assistant".into(), reply)])
-            .collect();
+        let mut history = Vec::new();
+        for exchange in &transcript.messages {
+            let Some(reply) = &exchange.reply else {
+                continue;
+            };
+            history.push(("user".into(), exchange.prompt.clone()));
+            history.extend(
+                exchange
+                    .trace
+                    .iter()
+                    .filter(|event| event.kind == TraceKind::User)
+                    .map(|event| ("user".into(), event.text.clone())),
+            );
+            history.push(("assistant".into(), reply.clone()));
+        }
         Self {
             agent: None,
             history,
@@ -652,6 +730,7 @@ impl Session {
         approvals: &Arc<ApprovalRelay>,
         cancellation: &CancellationToken,
         updates: &mut TurnObserver<'_>,
+        input: &TurnInput,
     ) -> Result<Option<InferredReply>> {
         if self
             .agent
@@ -698,6 +777,7 @@ impl Session {
             attachments,
             cancellation.clone(),
             updates,
+            input,
         ))
         .await;
         Ok(outcome?.map(|outcome| InferredReply {
@@ -705,6 +785,7 @@ impl Session {
             reasoning: outcome.reasoning,
             reported_effort: outcome.reported_effort,
             tools: outcome.tools,
+            follow_ups: outcome.follow_ups,
             usage: outcome.usage.map(TurnUsage::from),
             context: outcome.context_tokens.map(|used_tokens| ContextUsage {
                 used_tokens,
@@ -723,11 +804,9 @@ impl Session {
     ) -> Result<TurnResult> {
         let mut partial_reasoning = String::new();
         let mut partial_tools = Vec::<ToolActivity>::new();
+        let mut trace = Vec::<TraceItem>::new();
         let outcome = async {
-            let expanded = match &prompt.skill {
-                Some(name) => skills::prompt_for(cwd, name, &prompt.text),
-                None => Ok(prompt.text.clone()),
-            };
+            let expanded = skills::expand_prompt(cwd, prompt.skill.as_deref(), &prompt.text);
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
@@ -751,6 +830,13 @@ impl Session {
                             partial_tools.push(tool.clone());
                         }
                     }
+                    TurnUpdate::Trace(item) => {
+                        if let Some(current) = trace.get_mut(item.index as usize) {
+                            *current = item.clone();
+                        } else {
+                            trace.push(item.clone());
+                        }
+                    }
                 }
                 let _ = prompt.updates.send(update);
             };
@@ -763,6 +849,7 @@ impl Session {
                 approvals,
                 &cancellation,
                 &mut observe,
+                &prompt.input,
             ))
             .await?;
             if !filenames.is_empty() {
@@ -772,12 +859,20 @@ impl Session {
             Ok(reply.map(|reply| (expanded, reply)))
         }
         .await;
+        for input in prompt.input.close() {
+            trace.push(TraceItem::user(trace.len() as u32, input.display));
+        }
         approvals.finish_turn();
         let (expanded, inferred) = match outcome {
             Ok(Some(exchange)) if !cancellation.is_cancelled() => exchange,
             Err(error) if !cancellation.is_cancelled() => return Err(error),
             _ => {
                 self.agent = None;
+                for tool in trace.iter_mut().filter_map(|entry| entry.tool.as_mut()) {
+                    if tool.stage.is_pending() {
+                        tool.stage = ToolStage::Interrupted;
+                    }
+                }
                 let reasoning = (!partial_reasoning.is_empty()).then_some(partial_reasoning);
                 let (session_id, warning) = self.record_exchange(
                     cwd,
@@ -786,6 +881,7 @@ impl Session {
                         reply: None,
                         reasoning: reasoning.clone(),
                         tools: partial_tools.clone(),
+                        trace: trace.clone(),
                         context: None,
                         usage: None,
                         completed_at_ms: None,
@@ -794,6 +890,7 @@ impl Session {
                 return Ok(TurnResult {
                     reasoning,
                     tools: partial_tools,
+                    trace,
                     session_id,
                     warning,
                     ..TurnResult::default()
@@ -808,8 +905,11 @@ impl Session {
             tools,
             context,
             usage,
+            follow_ups,
         } = inferred;
         self.history.push(("user".into(), expanded));
+        self.history
+            .extend(follow_ups.into_iter().map(|text| ("user".into(), text)));
         self.history.push(("assistant".into(), reply.clone()));
         let (session_id, warning) = self.record_exchange(
             cwd,
@@ -818,6 +918,7 @@ impl Session {
                 reply: Some(reply.clone()),
                 reasoning: reasoning.clone(),
                 tools: tools.clone(),
+                trace: trace.clone(),
                 context,
                 usage,
                 completed_at_ms: SystemTime::now()
@@ -831,6 +932,7 @@ impl Session {
             reasoning,
             reported_effort,
             tools,
+            trace,
             warning,
             session_id,
             context,

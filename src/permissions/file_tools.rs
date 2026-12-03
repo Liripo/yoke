@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Permissions, ToolApproval, ToolResult,
+    Permissions, ToolApproval, ToolProgress, ToolResult,
     files::{ApprovedWrite, WorkspaceFiles},
     review::ReviewAction,
 };
@@ -60,6 +60,10 @@ impl FileTool {
     ) -> ToolDefinition {
         let path =
             json!({"type": "string", "description": "Path relative to the working directory"});
+        let readable_path = json!({
+            "type": "string",
+            "description": "Workspace-relative path or absolute path in an enabled skill directory"
+        });
         let pattern = json!({"type": "string"});
         let text = json!({"type": "string"});
         let edit = json!({
@@ -67,13 +71,13 @@ impl FileTool {
         });
         let (description, properties, required): (_, _, &[&str]) = match self {
             Self::Read => (
-                "Read a text file. Use the reported byte offset to continue.",
-                json!({"path":path,"offset":{"type":"integer","minimum":0}}),
+                "Read a text file in the workspace or an enabled skill directory. Use the reported byte offset to continue.",
+                json!({"path":readable_path,"offset":{"type":"integer","minimum":0}}),
                 &["path"],
             ),
             Self::List => (
-                "List the entries in a directory.",
-                json!({"path":path}),
+                "List the entries in a workspace directory or an enabled skill directory.",
+                json!({"path":readable_path}),
                 &[],
             ),
             Self::Glob => (
@@ -126,8 +130,12 @@ impl FileTool {
         args: Value,
         approval: Option<&ToolApproval<'_>>,
         cancellation: &CancellationToken,
+        progress: &mut ToolProgress<'_>,
     ) -> ToolResult {
         let ask = approval.is_some();
+        if !ask || !matches!(self, Self::Write) {
+            progress(crate::agent::ToolStage::Running);
+        }
         let worker_files = files.clone();
         let action = tokio::task::spawn_blocking(move || -> Result<FileAction> {
             let files = worker_files;
@@ -177,11 +185,13 @@ impl FileTool {
                 None,
                 summary,
                 cancellation,
+                progress,
             )
             .await
         {
             return error;
         }
+        progress(crate::agent::ToolStage::Running);
         let cancellation = cancellation.clone();
         match tokio::task::spawn_blocking(move || {
             ensure!(!cancellation.is_cancelled(), "Tool call cancelled.");
@@ -199,8 +209,27 @@ impl FileTool {
         use rig_tools::workspace::Workspace;
         let path = || files.path(args.get("path").and_then(Value::as_str).unwrap_or("."));
         match self {
-            Self::Read => {
-                let path = files.path(string(&args, "path")?);
+            Self::Read | Self::List => {
+                let listing = matches!(self, Self::List);
+                let path = if listing {
+                    path()
+                } else {
+                    files.path(string(&args, "path")?)
+                };
+                let skill_files;
+                let (files, path) = if files.scope() != Permissions::FullAccess
+                    && let Some((directory, relative)) =
+                        crate::skills::external_skill_path(files.root(), &path)?
+                {
+                    let (scope, path) = WorkspaceFiles::skill_scope(directory, &relative)?;
+                    skill_files = scope;
+                    (&skill_files, path)
+                } else {
+                    (files, path)
+                };
+                if listing {
+                    return Ok(files.list(&path)?);
+                }
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0);
                 ensure!(
                     offset < rig_tools::MAX_FILE_BYTES,
@@ -229,7 +258,6 @@ impl FileTool {
                 }
                 Ok(text)
             }
-            Self::List => Ok(files.list(&path())?),
             Self::Glob | Self::Grep => {
                 let pattern = string(&args, "pattern")?;
                 let search = SearchArgs::new(pattern).in_path(path().to_string_lossy());

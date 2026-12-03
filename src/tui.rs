@@ -12,11 +12,11 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use nsh_core::JsonValue;
 use nsh_core::clipboard::{ClipboardBackend, MemoryClipboard};
-use nsh_core::{Command, JsonValue};
 use nsh_platform_tui::{
     AppOptions, AppView, Bundle, ColorDepth, CursorStyle, Handled, Input, Modifiers, MouseButton,
-    MouseInput, MouseKind, NativeComponent, RunEvent,
+    MouseInput, MouseKind, RunEvent,
 };
 use ratatui::crossterm::{
     cursor::SetCursorStyle,
@@ -28,7 +28,6 @@ use ratatui::crossterm::{
 };
 use ratatui::{
     buffer::{Buffer, Cell, CellDiffOption},
-    layout::Rect,
     style::{Color, Modifier},
 };
 use terminal_colorsaurus::{QueryOptions, ThemeMode, color_palette};
@@ -79,7 +78,7 @@ pub fn run() -> Result<()> {
     options.capabilities.foreground_color = Some(foreground);
     options.ui_sets.push(yoke::registry());
     options.host.set_params(serde_json::Map::from_iter([(
-        "composerBackground".into(),
+        "copyOnMouseRelease".into(),
         JsonValue::Bool(true),
     )]));
     let clipboard = Arc::new(TerminalClipboard {
@@ -89,17 +88,6 @@ pub fn run() -> Result<()> {
     options.clipboard = Some(clipboard.clone());
     let monochrome = options.capabilities.colors == ColorDepth::Monochrome;
     let mut surface = AppView::new(options);
-    surface
-        .register_component(
-            "yoke.composer-background",
-            Box::new(move || {
-                Box::new(ComposerBackground {
-                    monochrome,
-                    has_selection: false,
-                })
-            }),
-        )
-        .map_err(anyhow::Error::msg)?;
     surface.load(Bundle::source(
         include_str!(concat!(env!("OUT_DIR"), "/yoke-ui.js")).into(),
     ))?;
@@ -180,45 +168,6 @@ impl ClipboardBackend for TerminalClipboard {
         if copied {
             self.copied.store(true, Ordering::Relaxed);
         }
-    }
-}
-
-struct ComposerBackground {
-    monochrome: bool,
-    has_selection: bool,
-}
-
-impl NativeComponent for ComposerBackground {
-    fn render(&mut self, area: Rect, buffer: &mut Buffer) {
-        if area.is_empty() {
-            return;
-        }
-        let clear_reverse_focus = self.monochrome && !self.has_selection;
-        for row in area.y..area.bottom() {
-            // The first cell is in the prompt gutter, outside NSH's input band.
-            let background = buffer[(area.x, row)].bg;
-            for column in area.x..area.right() {
-                let cell = &mut buffer[(column, row)];
-                cell.bg = background;
-                if clear_reverse_focus {
-                    cell.modifier
-                        .remove(Modifier::REVERSED | Modifier::UNDERLINED);
-                }
-            }
-        }
-    }
-
-    fn set_props(&mut self, props: &[(Arc<str>, Option<JsonValue>)]) {
-        if let Some((_, value)) = props
-            .iter()
-            .find(|(name, _)| name.as_ref() == "hasSelection")
-        {
-            self.has_selection = value.as_ref().and_then(JsonValue::as_bool).unwrap_or(false);
-        }
-    }
-
-    fn command(&mut self, _: &Command) -> bool {
-        false
     }
 }
 

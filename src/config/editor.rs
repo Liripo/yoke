@@ -122,10 +122,46 @@ pub(crate) fn save_project_trust(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn save_command_rule(rule: &CommandRule) -> Result<()> {
+pub(crate) fn save_skill_enabled(skill_path: &str, enabled: bool) -> Result<()> {
+    let path = config_path().context("cannot locate ~/.yoke/config.toml")?;
+    update_toml(&path, parse_file_config, |doc| {
+        let skills = doc
+            .entry("skills")
+            .or_insert_with(|| {
+                let mut table = Table::new();
+                table.set_implicit(true);
+                Item::Table(table)
+            })
+            .as_table_like_mut()
+            .context("skills 必须为 TOML 表。")?;
+        let overrides = skills
+            .entry("config")
+            .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
+            .as_array_of_tables_mut()
+            .context("skills.config 必须为 TOML 表的数组。")?;
+        overrides.retain(|item| {
+            item.get("path")
+                .and_then(Item::as_str)
+                .is_none_or(|path| super::expand_home(Path::new(path)) != Path::new(skill_path))
+        });
+        if !enabled {
+            let mut item = Table::new();
+            set_string(&mut item, "path", skill_path);
+            set_value(&mut item, "enabled", false.into());
+            overrides.push(item);
+        }
+        if overrides.is_empty() {
+            skills.remove("config");
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub(crate) fn save_command_rule(directory: &str, rule: &CommandRule) -> Result<()> {
     let path = command_rules_path().context("cannot locate ~/.yoke/rules/commands.toml")?;
     update_toml(&path, parse_command_rules, |doc| {
-        let rules = doc
+        let rules = project_table(doc, directory)?
             .entry("command_approvals")
             .or_insert(Item::ArrayOfTables(ArrayOfTables::new()))
             .as_array_of_tables_mut()

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::agent::ToolActivity;
+use crate::agent::{ToolActivity, TraceItem};
 
 use super::usage::{TurnUsage, UsageDay};
 use super::{ContextUsage, Project};
@@ -25,6 +25,8 @@ use super::{ContextUsage, Project};
 pub struct SessionSummary {
     pub id: String,
     pub title: String,
+    #[prop(skip_none)]
+    pub updated_at_ms: Option<u64>,
 }
 
 #[derive(JsObject)]
@@ -59,6 +61,8 @@ pub struct Exchange {
     pub reasoning: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolActivity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trace: Vec<TraceItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
     pub context: Option<ContextUsage>,
@@ -106,6 +110,8 @@ struct TurnMeta {
     order: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tools: Vec<ToolActivity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    trace: Vec<TraceItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<String>,
 }
@@ -198,6 +204,7 @@ impl<'a> SessionStore<'a> {
             .map(|session| SessionSummary {
                 id: session.id,
                 title: session.title,
+                updated_at_ms: session.index.completed_at_ms,
             })
             .collect())
     }
@@ -403,6 +410,7 @@ impl<'a> SessionStore<'a> {
                     reply: None,
                     reasoning: meta.reasoning.clone(),
                     tools: meta.tools.clone(),
+                    trace: meta.trace.clone(),
                     context: None,
                     usage: None,
                     completed_at_ms: None,
@@ -428,6 +436,7 @@ impl<'a> SessionStore<'a> {
                 reply: Some(reply.text()),
                 reasoning: (!reasoning.is_empty()).then_some(reasoning),
                 tools: meta.map(|meta| meta.tools.clone()).unwrap_or_default(),
+                trace: meta.map(|meta| meta.trace.clone()).unwrap_or_default(),
                 context: meta.and_then(|meta| meta.context),
                 usage: meta.and_then(|meta| meta.usage),
                 completed_at_ms: meta.and_then(|meta| meta.completed_at_ms),
@@ -506,6 +515,7 @@ impl<'a> SessionStore<'a> {
                 completed_at_ms: exchange.completed_at_ms,
                 order,
                 tools: exchange.tools.clone(),
+                trace: exchange.trace.clone(),
                 reasoning: if exchange.reply.is_none() {
                     exchange.reasoning.clone()
                 } else {
@@ -737,6 +747,7 @@ mod tests {
             reply: Some(reply.into()),
             reasoning: None,
             tools: Vec::new(),
+            trace: Vec::new(),
             context: None,
             usage: None,
             completed_at_ms: None,

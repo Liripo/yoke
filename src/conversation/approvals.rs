@@ -16,6 +16,8 @@ use crate::{
     permissions::{CommandApproval, CommandRule},
 };
 
+use super::turn_input::{FollowUp, TurnInput};
+
 #[derive(JsObject)]
 pub struct ApprovalPrompt {
     pub id: String,
@@ -50,6 +52,7 @@ enum Activity {
 
 struct TurnState {
     cancellation: CancellationToken,
+    input: Arc<TurnInput>,
     agent_id: Option<String>,
     events: mpsc::UnboundedSender<ApprovalPrompt>,
     pending: HashMap<String, PendingApproval>,
@@ -81,10 +84,12 @@ impl ApprovalRelay {
     pub(super) fn begin_turn(
         self: &Arc<Self>,
         cancellation: CancellationToken,
+        input: Arc<TurnInput>,
     ) -> Result<(ActivityGuard, mpsc::UnboundedReceiver<ApprovalPrompt>), &'static str> {
         let (events, receiver) = mpsc::unbounded_channel();
         let guard = self.begin(Activity::Turn(TurnState {
             cancellation,
+            input,
             agent_id: None,
             events,
             pending: HashMap::new(),
@@ -94,6 +99,11 @@ impl ApprovalRelay {
 
     pub(super) fn begin_switch(self: &Arc<Self>) -> Result<ActivityGuard, &'static str> {
         self.begin(Activity::Exclusive)
+    }
+
+    pub(super) fn steer(&self, input: FollowUp) -> bool {
+        let state = self.state.lock().expect("approval state");
+        matches!(state.active.as_ref(), Some(Activity::Turn(turn)) if !turn.cancellation.is_cancelled() && turn.input.submit(input))
     }
 
     pub(super) fn set_agent(&self, id: &str) {
@@ -189,7 +199,10 @@ impl ApprovalRelay {
         command: CommandApproval,
         summary: String,
     ) -> anyhow::Result<bool> {
-        let command_directory = directory.to_owned();
+        let Some(directory) = directory.to_str().map(str::to_owned) else {
+            return Ok(self.approve(agent_id, "shell", summary).await);
+        };
+        let command_directory = directory.clone();
         let exact = matches!(&command, CommandApproval::Exact(_));
         let (reused, suggestion) = tokio::task::spawn_blocking(move || {
             let rules = command_rules(&command_directory).unwrap_or_default();
@@ -201,23 +214,26 @@ impl ApprovalRelay {
                 } => (commands, candidates, scope),
                 CommandApproval::Exact(rule) => return (rules.contains(&rule), Some(rule)),
             };
-            let missing: Vec<_> = commands
-                .iter()
-                .filter(|words| {
-                    !rules.iter().any(|rule| {
-                        rule.scope == scope
-                            && !rule.prefix.is_empty()
-                            && words.starts_with(&rule.prefix)
-                    })
+            let chained = commands.len() > 1;
+            let mut missing = commands.into_iter().filter(|words| {
+                !rules.iter().any(|rule| {
+                    rule.scope == scope
+                        && !rule.prefix.is_empty()
+                        && words.starts_with(&rule.prefix)
                 })
-                .collect();
-            if missing.is_empty() {
+            });
+            let Some(first) = missing.next() else {
                 return (true, None);
-            }
-            let suggestion = candidates
-                .into_iter()
-                .find(|prefix| missing.iter().all(|words| words.starts_with(prefix)))
-                .map(|prefix| CommandRule { scope, prefix });
+            };
+            let prefix = if missing.next().is_some() {
+                Some(first)
+            } else {
+                candidates
+                    .into_iter()
+                    .find(|prefix| first.starts_with(prefix))
+                    .or_else(|| chained.then_some(first))
+            };
+            let suggestion = prefix.map(|prefix| CommandRule { scope, prefix });
             (false, suggestion)
         })
         .await?;
@@ -226,7 +242,7 @@ impl ApprovalRelay {
         }
         let label = suggestion.as_ref().map(|rule| {
             if exact {
-                return "以后允许这条完整命令（所有项目）".to_owned();
+                return "以后允许这条完整命令（仅当前项目）".to_owned();
             }
             let prefix = rule
                 .prefix
@@ -244,14 +260,14 @@ impl ApprovalRelay {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            format!("以后允许以 {prefix} 开头的命令（所有项目）")
+            format!("以后允许以 {prefix} 开头的命令（仅当前项目）")
         });
         match self.review(agent_id, "shell", summary, label).await {
             ApprovalDecision::ApproveOnce => Ok(true),
             ApprovalDecision::Deny => Ok(false),
             ApprovalDecision::ApprovePrefix => {
                 let rule = suggestion.expect("prefix approval requires a proposal");
-                tokio::task::spawn_blocking(move || save_command_rule(&rule)).await??;
+                tokio::task::spawn_blocking(move || save_command_rule(&directory, &rule)).await??;
                 Ok(true)
             }
         }
@@ -280,7 +296,9 @@ mod tests {
         let relay = Arc::new(ApprovalRelay::default());
         assert!(!relay.interrupt());
         let token = CancellationToken::new();
-        let (activity, mut events) = relay.begin_turn(token.clone()).unwrap();
+        let (activity, mut events) = relay
+            .begin_turn(token.clone(), Arc::new(TurnInput::default()))
+            .unwrap();
         relay.set_agent("first-agent");
         let Some(mut answer) = relay.request("first-agent", "write", "write file".into(), None)
         else {
@@ -304,7 +322,9 @@ mod tests {
         assert!(!relay.interrupt());
         drop(switch);
         let next_token = CancellationToken::new();
-        let (_activity, mut events) = relay.begin_turn(next_token.clone()).unwrap();
+        let (_activity, mut events) = relay
+            .begin_turn(next_token.clone(), Arc::new(TurnInput::default()))
+            .unwrap();
         relay.set_agent("next-agent");
         assert!(
             relay

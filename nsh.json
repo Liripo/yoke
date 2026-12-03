@@ -7,13 +7,17 @@
   "theme": {
     "cssVars": {
       "light": {
+        "picker-search": "#0000000A",
         "composer-prompt": "#8D5900",
         "transcript-prompt": "#EEE9DF",
+        "success": "#286B3A",
         "warning": "#754711"
       },
       "dark": {
+        "picker-search": "#FFFFFF1F",
         "composer-prompt": "#F2D083",
         "transcript-prompt": "#5A5F69",
+        "success": "#8CDC9A",
         "warning": "#EDC380"
       }
     }

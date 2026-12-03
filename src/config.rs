@@ -1,7 +1,7 @@
 mod editor;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env, fs, io,
     ops::Range,
     path::{Path, PathBuf},
@@ -17,7 +17,7 @@ use crate::permissions::CommandRule;
 
 pub(crate) use editor::{
     ProviderSettings, config_revision, load_provider_settings, save_command_rule,
-    save_default_model, save_project_trust, save_provider,
+    save_default_model, save_project_trust, save_provider, save_skill_enabled,
 };
 
 pub(crate) fn expand_home(path: &Path) -> PathBuf {
@@ -48,6 +48,30 @@ struct FileConfig {
     providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     projects: BTreeMap<String, ProjectConfig>,
+    #[serde(default)]
+    skills: SkillsConfig,
+}
+
+#[derive(Default, Deserialize)]
+struct SkillsConfig {
+    #[serde(default)]
+    config: Vec<SkillConfig>,
+}
+
+#[derive(Deserialize)]
+struct SkillConfig {
+    path: PathBuf,
+    enabled: bool,
+}
+
+pub(crate) fn disabled_skill_paths() -> Result<HashSet<PathBuf>> {
+    Ok(read_config()?
+        .skills
+        .config
+        .into_iter()
+        .filter(|skill| !skill.enabled)
+        .map(|skill| expand_home(&skill.path))
+        .collect())
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -67,22 +91,18 @@ struct ProjectConfig {
 #[derive(Deserialize)]
 struct CommandRulesConfig {
     #[serde(default)]
-    command_approvals: Vec<CommandRule>,
-    #[serde(default)]
     projects: BTreeMap<String, ProjectConfig>,
 }
 
-pub(crate) fn command_rules(directory: &Path) -> Result<Vec<CommandRule>> {
-    let key = directory.to_string_lossy();
+pub(crate) fn command_rules(directory: &str) -> Result<Vec<CommandRule>> {
     let mut rules = read_config()?
         .projects
-        .remove(key.as_ref())
+        .remove(directory)
         .map(|project| project.command_approvals)
         .unwrap_or_default();
     if let Some(path) = command_rules_path() {
         let mut saved = parse_command_rules(&path, &read_config_source(&path)?)?;
-        rules.extend(saved.command_approvals);
-        if let Some(project) = saved.projects.remove(key.as_ref()) {
+        if let Some(project) = saved.projects.remove(directory) {
             rules.extend(project.command_approvals);
         }
     }

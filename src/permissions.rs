@@ -27,21 +27,35 @@ pub(crate) use shell::ShellPolicy;
 
 pub(crate) struct ToolResult {
     text: String,
-    pub(crate) is_error: bool,
+    pub(crate) outcome: ToolOutcome,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolOutcome {
+    Completed,
+    Failed,
+    Denied,
 }
 
 impl ToolResult {
     pub(crate) fn success(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            is_error: false,
+            outcome: ToolOutcome::Completed,
         }
     }
 
     pub(crate) fn error(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            is_error: true,
+            outcome: ToolOutcome::Failed,
+        }
+    }
+
+    fn denied(text: String) -> Self {
+        Self {
+            text,
+            outcome: ToolOutcome::Denied,
         }
     }
 
@@ -49,6 +63,8 @@ impl ToolResult {
         self.text
     }
 }
+
+pub(crate) type ToolProgress<'a> = dyn FnMut(crate::agent::ToolStage) + Send + 'a;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum Permissions {
@@ -100,13 +116,15 @@ impl ToolApproval<'_> {
         command: Option<CommandApproval>,
         summary: String,
         cancellation: &CancellationToken,
+        progress: &mut ToolProgress<'_>,
     ) -> Result<(), ToolResult> {
         if let Some((model, user_request)) = self.reviewer {
+            progress(crate::agent::ToolStage::Reviewing);
             return match review::review(model, user_request, workspace, action, cancellation).await
             {
                 ReviewDecision::Allow if !cancellation.is_cancelled() => Ok(()),
                 ReviewDecision::Allow => Err(ToolResult::error("Tool call cancelled.")),
-                ReviewDecision::Deny(reason) => Err(ToolResult::error(format!(
+                ReviewDecision::Deny(reason) => Err(ToolResult::denied(format!(
                     "Automatic review denied the operation: {reason}"
                 ))),
                 ReviewDecision::Unavailable(reason) => Err(ToolResult::error(format!(
@@ -127,7 +145,7 @@ impl ToolApproval<'_> {
         if approved && !cancellation.is_cancelled() {
             Ok(())
         } else {
-            Err(ToolResult::error(format!("{tool} operation refused.")))
+            Err(ToolResult::denied(format!("{tool} operation refused.")))
         }
     }
 }
@@ -154,6 +172,10 @@ impl ToolSet {
         })
     }
 
+    pub(crate) fn workspace(&self) -> &std::path::Path {
+        self.files.root()
+    }
+
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions: Vec<_> = self
             .file_tools
@@ -176,6 +198,7 @@ impl ToolSet {
         arguments: Value,
         approval: Option<&ToolApproval<'_>>,
         cancellation: &CancellationToken,
+        progress: &mut ToolProgress<'_>,
     ) -> ToolResult {
         if cancellation.is_cancelled() {
             return ToolResult::error("Tool call cancelled.");
@@ -183,13 +206,21 @@ impl ToolSet {
         if name == "shell"
             && let Some(shell) = &self.shell
         {
-            return shell.call(arguments, approval, cancellation).await;
+            return shell
+                .call(arguments, approval, cancellation, progress)
+                .await;
         }
         match self.file_tools.iter().find(|tool| tool.name() == name) {
             Some(tool) => {
                 let approval = approval.filter(|_| self.approve_file_writes);
-                tool.call(self.files.clone(), arguments, approval, cancellation)
-                    .await
+                tool.call(
+                    self.files.clone(),
+                    arguments,
+                    approval,
+                    cancellation,
+                    progress,
+                )
+                .await
             }
             None => ToolResult::error(format!(
                 "Tool {name:?} is blocked by the active permissions."

@@ -25,9 +25,15 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::conversation::approvals::ApprovalRelay;
+use crate::conversation::turn_input::TurnInput;
 use crate::permissions::{
-    InteractivePermissions, Permissions, ToolApproval, ToolPolicy, ToolResult, ToolSet,
+    InteractivePermissions, Permissions, ToolApproval, ToolOutcome, ToolPolicy, ToolResult, ToolSet,
 };
+
+mod trace;
+
+use trace::{ResponseTrace, TraceTool};
+pub use trace::{ToolStage, TraceItem, TraceKind};
 
 const MAX_ITERATIONS: usize = 200;
 const PREAMBLE: &str = "You are Yoke, a coding agent. Use the supplied tools to work on the current project. Follow the user's instructions and respect the active permissions. Report refused or failed actions accurately.";
@@ -79,6 +85,7 @@ pub struct TurnOutcome {
     pub usage: Option<Usage>,
     pub context_tokens: Option<u64>,
     pub context_window: Option<u64>,
+    pub(crate) follow_ups: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize, JsObject)]
@@ -96,6 +103,7 @@ pub struct ToolActivity {
 pub(crate) enum TurnUpdate {
     Reasoning(String),
     Tool(ToolActivity),
+    Trace(TraceItem),
 }
 
 pub(crate) type TurnObserver<'a> = dyn FnMut(TurnUpdate) + Send + 'a;
@@ -183,11 +191,13 @@ impl Agent {
         prompt: &str,
         on_progress: Option<fn(AgentProgress)>,
     ) -> Result<TurnOutcome> {
+        let prompt = crate::skills::expand_prompt(self.tools.workspace(), None, prompt)?;
         self.complete(
             Message::user(prompt),
             &[],
             CancellationToken::new(),
             on_progress,
+            None,
             None,
             None,
         )
@@ -203,6 +213,7 @@ impl Agent {
         attachments: Vec<Attachment>,
         cancellation: CancellationToken,
         updates: &mut TurnObserver<'_>,
+        input: &TurnInput,
     ) -> Result<Option<TurnOutcome>> {
         let mut content = vec![UserContent::text(prompt)];
         for attachment in attachments {
@@ -244,19 +255,27 @@ impl Agent {
             None,
             Some(updates),
             Some(user_request),
+            Some(input),
         )
         .await
     }
 
     async fn complete(
         &mut self,
-        input: Message,
+        message: Message,
         seed: &[(String, String)],
         cancellation: CancellationToken,
         on_progress: Option<fn(AgentProgress)>,
         mut updates: Option<&mut TurnObserver<'_>>,
         user_request: Option<&str>,
+        input: Option<&TurnInput>,
     ) -> Result<Option<TurnOutcome>> {
+        enum Sample<T> {
+            Response(T),
+            Interrupted,
+            Steered,
+        }
+
         let mut messages = self.messages.clone();
         if messages.is_empty() {
             messages.extend(seed.iter().map(|(role, text)| {
@@ -267,7 +286,7 @@ impl Agent {
                 })
             }));
         }
-        messages.push(Arc::new(input));
+        messages.push(Arc::new(message));
         let definitions = self.tools.definitions();
         let preamble = match self.tools.shell_approval_instructions() {
             Some(instructions) => format!("{PREAMBLE}\n\n{instructions}"),
@@ -276,19 +295,32 @@ impl Agent {
         let mut totals = UsageTotals::default();
         let mut reasoning_parts = Vec::new();
         let mut tools = Vec::new();
+        let mut follow_ups = Vec::new();
+        let mut reviewer_request = user_request.unwrap_or_default().to_owned();
+        let mut trace_index = 0;
         let mut params = json!({"store": false});
         if let Some(reasoning) = self.reasoning {
             params["reasoning"] = json!({"effort": reasoning.as_str()});
         }
-        let approval = self.approvals.as_ref().map(|(id, relay)| ToolApproval {
-            agent_id: id,
-            relay,
-            reviewer: self
-                .auto_review
-                .then(|| (&self.model, user_request.unwrap_or_default())),
-        });
-
         for iteration in 1..=MAX_ITERATIONS {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            if let Some(input) = input {
+                for follow_up in input.drain() {
+                    if let Some(post) = updates.as_deref_mut() {
+                        post(TurnUpdate::Trace(TraceItem::user(
+                            trace_index,
+                            follow_up.display.clone(),
+                        )));
+                        trace_index += 1;
+                    }
+                    reviewer_request.push_str("\n\n");
+                    reviewer_request.push_str(&follow_up.display);
+                    messages.push(Arc::new(Message::user(&follow_up.text)));
+                    follow_ups.push(follow_up.text);
+                }
+            }
             if let Some(progress) = on_progress {
                 progress(AgentProgress::IterationStarted {
                     iteration,
@@ -302,6 +334,7 @@ impl Agent {
                 .tools(definitions.clone())
                 .additional_params(params.clone());
             let mut stream = self.model.stream(request).map_err(provider_error)?;
+            let mut trace = ResponseTrace::default();
             let finish = async {
                 if let Some(post) = updates.as_deref_mut() {
                     let mut pending = if reasoning_parts.is_empty() {
@@ -311,7 +344,9 @@ impl Agent {
                     };
                     let mut last = None::<Instant>;
                     while let Some(event) = stream.next().await {
-                        if let Item::Event(StreamEvent::Reasoning { text, .. }) = event? {
+                        let Item::Event(event) = event? else { continue };
+                        trace.push(&event, &mut trace_index, post);
+                        if let StreamEvent::Reasoning { text, .. } = event {
                             pending.push_str(&text);
                             if last.is_none_or(|at| at.elapsed() >= Duration::from_millis(50)) {
                                 post(TurnUpdate::Reasoning(std::mem::take(&mut pending)));
@@ -327,11 +362,21 @@ impl Agent {
             };
             let response = tokio::select! {
                 biased;
-                _ = cancellation.cancelled() => return Ok(None),
-                response = tokio::time::timeout(Duration::from_secs(180), finish) => {
-                    response.context("模型服务回复超时，请重试。")?.map_err(provider_error)?
-                }
+                _ = cancellation.cancelled() => Sample::Interrupted,
+                _ = async { input.expect("enabled steering").wait().await }, if input.is_some() => Sample::Steered,
+                response = tokio::time::timeout(Duration::from_secs(180), finish) => Sample::Response(response),
             };
+            if let Some(post) = updates.as_deref_mut() {
+                trace.flush(post);
+            }
+            let response = match response {
+                Sample::Response(response) => response,
+                Sample::Interrupted => return Ok(None),
+                Sample::Steered => continue,
+            };
+            let response = response
+                .context("模型服务回复超时，请重试。")?
+                .map_err(provider_error)?;
             ensure!(!response.stop().is_failure(), "模型服务未能完成回复。");
             totals.record(&response.usage);
             let reasoning = response.reasoning();
@@ -343,19 +388,55 @@ impl Agent {
             messages.push(Arc::new(message));
 
             let mut results = Vec::new();
+            let approval = self.approvals.as_ref().map(|(id, relay)| ToolApproval {
+                agent_id: id,
+                relay,
+                reviewer: self
+                    .auto_review
+                    .then_some((&self.model, reviewer_request.as_str())),
+            });
             for call in response.tool_calls() {
                 if cancellation.is_cancelled() {
                     return Ok(None);
                 }
+                if input.is_some_and(TurnInput::has_pending) {
+                    let mut answer = call.result(vec![ToolResultContent::text(
+                        "Skipped because the user sent a follow-up before this tool started. Reassess before retrying.",
+                    )]);
+                    answer.is_error = true;
+                    results.push(answer);
+                    continue;
+                }
                 let tool_name = call.function.name.to_string();
+                let mut trace_entry = updates.is_some().then(|| {
+                    let entry = TraceItem {
+                        index: trace_index,
+                        kind: TraceKind::Tool,
+                        text: tool_target(&tool_name, &call.function.arguments).unwrap_or_default(),
+                        tool: Some(TraceTool {
+                            name: tool_name.clone(),
+                            stage: ToolStage::Preparing,
+                            output: String::new(),
+                            omitted_lines: 0,
+                            clipped_line: false,
+                        }),
+                    };
+                    trace_index += 1;
+                    entry
+                });
                 let activity = updates.as_deref_mut().map(|post| {
                     let activity = ToolActivity {
                         index: tools.len() as u32,
                         name: tool_name.clone(),
-                        target: tool_target(&tool_name, &call.function.arguments),
+                        target: trace_entry
+                            .as_ref()
+                            .and_then(|entry| (!entry.text.is_empty()).then(|| entry.text.clone())),
                         success: None,
                     };
                     post(TurnUpdate::Tool(activity.clone()));
+                    if let Some(entry) = &trace_entry {
+                        post(TurnUpdate::Trace(entry.clone()));
+                    }
                     activity
                 });
                 if let Some(progress) = on_progress {
@@ -368,37 +449,66 @@ impl Agent {
                 {
                     ToolResult::error("Incomplete tool arguments. Submit a complete call.")
                 } else {
+                    let mut progress = |stage| {
+                        if let (Some(post), Some(entry)) =
+                            (updates.as_deref_mut(), trace_entry.as_mut())
+                        {
+                            if let Some(tool) = &mut entry.tool {
+                                tool.stage = stage;
+                            }
+                            post(TurnUpdate::Trace(entry.clone()));
+                        }
+                    };
                     self.tools
                         .call(
                             &tool_name,
                             serde_json::Value::Object(call.function.arguments.clone()),
                             approval.as_ref(),
                             &cancellation,
+                            &mut progress,
                         )
                         .await
                 };
                 if cancellation.is_cancelled() {
                     return Ok(None);
                 }
+                let is_error = result.outcome != ToolOutcome::Completed;
                 if let Some(progress) = on_progress {
                     progress(AgentProgress::ToolCallCompleted {
                         tool_name,
-                        success: !result.is_error,
+                        success: !is_error,
                     });
                 }
-                let is_error = result.is_error;
+                let stage = match result.outcome {
+                    ToolOutcome::Completed => ToolStage::Completed,
+                    ToolOutcome::Failed => ToolStage::Failed,
+                    ToolOutcome::Denied => ToolStage::Denied,
+                };
+                let output = result.text();
+                if let (Some(post), Some(mut entry)) = (updates.as_deref_mut(), trace_entry) {
+                    if let Some(tool) = &mut entry.tool {
+                        tool.finish(stage, &output);
+                    }
+                    post(TurnUpdate::Trace(entry));
+                }
                 if let (Some(post), Some(mut activity)) = (updates.as_deref_mut(), activity) {
                     activity.success = Some(!is_error);
                     post(TurnUpdate::Tool(activity.clone()));
                     tools.push(activity);
                 }
-                let mut answer = call.result(vec![ToolResultContent::text(result.text())]);
+                let mut answer = call.result(vec![ToolResultContent::text(output)]);
                 answer.is_error = is_error;
                 results.push(answer);
             }
             if results.is_empty() {
+                if input.is_some_and(|input| !input.finish_if_idle()) {
+                    continue;
+                }
                 let reply = response.text();
                 ensure!(!reply.trim().is_empty(), "模型服务返回空回复。");
+                if let Some(post) = updates.as_deref_mut() {
+                    trace.finish_answer(post);
+                }
                 self.messages = messages;
                 let usage = (totals.tokens.input_tokens.is_some()
                     || totals.tokens.output_tokens.is_some()
@@ -411,16 +521,15 @@ impl Agent {
                         .raw
                         .pointer("/reasoning/effort")
                         .and_then(Value::as_str)
-                        .and_then(|effort| match effort {
-                            "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => {
-                                Some(effort.to_owned())
-                            }
-                            _ => None,
-                        }),
+                        .filter(|effort| {
+                            !effort.trim().is_empty() && !effort.chars().any(char::is_control)
+                        })
+                        .map(str::to_owned),
                     tools,
                     usage,
                     context_tokens,
                     context_window: None,
+                    follow_ups,
                 }));
             }
             messages.push(Arc::new(Message::tool_results(results)));

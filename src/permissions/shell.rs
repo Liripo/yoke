@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(any(target_os = "linux", windows))]
 use super::files::PROTECTED_METADATA_NAMES;
-use super::{InteractivePermissions, ToolApproval, ToolResult, review::ReviewAction};
+use super::{InteractivePermissions, ToolApproval, ToolProgress, ToolResult, review::ReviewAction};
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -108,7 +108,7 @@ impl Shell {
             if cfg!(unix) && self.mode != Some(InteractivePermissions::ApproveForMe) {
                 properties["prefix_rule"] = json!({
                     "type": "array", "items": {"type": "string"}, "minItems": 1,
-                    "description": "For an escalated command, propose a narrow reusable prefix as command arguments, such as [\"git\", \"pull\"]. The user can approve this prefix for future invocations."
+                    "description": "For an escalated command, propose a narrow reusable prefix as command arguments, such as [\"git\", \"status\"]. The user can approve this prefix for future invocations in the current project."
                 });
             }
         }
@@ -129,6 +129,7 @@ impl Shell {
         args: Value,
         approval: Option<&ToolApproval<'_>>,
         cancellation: &CancellationToken,
+        progress: &mut ToolProgress<'_>,
     ) -> ToolResult {
         let Some(command) = args.get("command").and_then(Value::as_str) else {
             return ToolResult::error("Expected a shell command.");
@@ -222,13 +223,18 @@ impl Shell {
                     command_approval,
                     summary,
                     cancellation,
+                    progress,
                 )
                 .await
             {
                 return error;
             }
         }
+        progress(crate::agent::ToolStage::Running);
         let workspace = self.workspace.clone();
+        let path_text = command.replace('\\', "/");
+        let mentions_skill =
+            path_text.contains(".agents/skills/") || path_text.contains(".yoke/skills/");
         let command = command.to_owned();
         let token = cancellation.clone();
         match tokio::task::spawn_blocking(move || {
@@ -244,11 +250,13 @@ impl Shell {
         {
             Ok(Ok((output, true))) => ToolResult::success(output),
             Ok(Ok((mut output, false))) => {
-                if policy != ShellPolicy::FullAccess
-                    && self.allows_escalation()
-                    && likely_sandbox_denial(&output)
-                {
-                    output.push_str("\nThe workspace sandbox may have denied this command. If it needs access outside the sandbox, request require_escalated with a justification for separate approval.");
+                if policy != ShellPolicy::FullAccess {
+                    if mentions_skill {
+                        output.push_str("\nTo inspect an enabled skill directory, use list for directory entries and file_read for text, with absolute paths.");
+                    }
+                    if self.allows_escalation() && likely_sandbox_denial(&output) {
+                        output.push_str("\nFor operations that still need access outside the sandbox, request require_escalated with a justification for separate approval.");
+                    }
                 }
                 ToolResult::error(output)
             }
