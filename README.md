@@ -8,23 +8,21 @@ Yoke 是基于 Rust、NSH 的本地编码 agent，提供交互 TUI、桌面端�
 
 ### 二进制安装
 
-安装脚本支持 macOS Apple Silicon 和 Linux x86_64。它从 GitHub Releases 下载对应的最新版本，校验 SHA-256 后安装到 `~/.local/bin`。Linux 上运行脚本需要 `python3`。
+**macOS Apple Silicon 和 Linux x86_64 CLI**。安装脚本下载最新版本，校验 SHA-256 后安装到 `~/.local/bin`。Linux 需要 `python3`。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Liripo/yoke/main/scripts/install.sh | sh
 ```
 
-运行 `yoke --version` 确认版本。如果终端找不到 `yoke`，运行 `export PATH="$HOME/.local/bin:$PATH"`。
+如果终端找不到 `yoke`，运行 `export PATH="$HOME/.local/bin:$PATH"`。
 
-手动安装时，从 [GitHub Releases](https://github.com/Liripo/yoke/releases) 下载对应的压缩包，解压后将 `yoke` 放入 `PATH` 中的目录。
+**Windows x64 CLI**。
 
-- macOS Apple Silicon 使用 `yoke-cli-*-aarch64-apple-darwin.tar.gz`。
-- Linux x86_64 使用 `yoke-cli-*-x86_64-unknown-linux-gnu.tar.gz`，需要 glibc。
-- Windows x64 使用 `yoke-cli-*-x86_64-pc-windows-msvc.zip`，解压后运行 `yoke.exe`。
+```powershell
+irm 'https://raw.githubusercontent.com/Liripo/yoke/main/scripts/install.ps1' | iex
+```
 
-**桌面版**。[在 GitHub Releases 下载](https://github.com/Liripo/yoke/releases) 下载 `Yoke_*_aarch64.dmg`。
-
-Windows x64 桌面版下载 `yoke-desktop-*-x86_64-pc-windows-msvc.zip`，解压后运行 `yoke-desktop.exe`。
+[下载桌面版](https://github.com/Liripo/yoke/releases)
 
 ### 从源码编译
 

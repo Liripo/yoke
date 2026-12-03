@@ -200,9 +200,43 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $env:BIN_PATH --help
 
+      - name: Install Inno Setup
+        if: matrix.variant == 'gui'
+        run: choco install innosetup --version=6.7.1 --yes --no-progress
+
       - name: Package Windows build
-        if: github.event_name == 'push'
         run: ./scripts/package-windows.ps1 -Variant ${{ matrix.variant }} -Binary $env:BIN_PATH
+
+      - name: Verify PowerShell CLI installation
+        if: matrix.variant == 'cli'
+        run: |
+          $archive = (Get-Item dist/yoke-cli-*-x86_64-pc-windows-msvc.zip).FullName
+          ./tests/install-windows.ps1 -Archive $archive
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File tests/install-windows.ps1 -Archive $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify desktop installer
+        if: matrix.variant == 'gui'
+        run: |
+          $setup = (Get-Item dist/Yoke_*_x64-setup.exe).FullName
+          $install = Join-Path $env:RUNNER_TEMP 'yoke-desktop-install'
+          $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$install`"")
+          $result = Start-Process -FilePath $setup -ArgumentList $arguments -Wait -PassThru
+          if ($result.ExitCode -ne 0) { throw "Setup failed with exit code $($result.ExitCode)." }
+          $uninstaller = Get-Item "$install/unins*.exe"
+          $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Yoke.lnk'
+          try {
+            $version = & "$install/yoke-desktop.exe" --version
+            if ($LASTEXITCODE -ne 0 -or $version -notmatch '^yoke-desktop [0-9]') {
+              throw 'The installed desktop binary did not report a version.'
+            }
+            Get-Item "$install/LICENSE", "$install/THIRD-PARTY-NOTICES", "$install/licenses/shadcn-nsh/LICENSE-APACHE", $shortcut | Out-Null
+          } finally {
+            $result = Start-Process -FilePath $uninstaller.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            if ($result.ExitCode -ne 0 -or (Test-Path "$install/yoke-desktop.exe") -or (Test-Path $shortcut)) {
+              throw 'The desktop uninstaller failed.'
+            }
+          }
 
       - name: Upload Windows release assets
         if: github.event_name == 'push'
@@ -241,9 +275,9 @@ jobs:
           linux_cli=(yoke-cli-*-x86_64-unknown-linux-gnu.tar.gz)
           gui=(Yoke_*_aarch64.dmg)
           windows_cli=(yoke-cli-*-x86_64-pc-windows-msvc.zip)
-          windows_gui=(yoke-desktop-*-x86_64-pc-windows-msvc.zip)
+          windows_gui=(Yoke_*_x64-setup.exe)
           if (( ${#macos_cli[@]} != 1 || ${#linux_cli[@]} != 1 || ${#gui[@]} != 1 || ${#windows_cli[@]} != 1 || ${#windows_gui[@]} != 1 )); then
-            echo 'Expected macOS, Linux and Windows CLI archives, a macOS desktop disk image, and a Windows desktop archive.' >&2
+            echo 'Expected CLI archives for macOS, Linux, and Windows, a macOS disk image, and a Windows setup EXE.' >&2
             exit 1
           fi
 

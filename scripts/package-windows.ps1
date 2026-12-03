@@ -29,40 +29,44 @@ try {
     $reader.Dispose()
 }
 
-$asset = "yoke-$Variant-$version-x86_64-pc-windows-msvc.zip"
-if ($Variant -eq 'gui') { $asset = "yoke-desktop-$version-x86_64-pc-windows-msvc.zip" }
+$asset = if ($Variant -eq 'cli') { "yoke-cli-$version-x86_64-pc-windows-msvc.zip" } else { "Yoke_${version}_x64-setup.exe" }
 $repo = Split-Path -Parent $PSScriptRoot
-$notices = @{
-    LICENSE = (Join-Path $repo 'LICENSE')
-    'THIRD-PARTY-NOTICES' = (Join-Path $repo 'THIRD-PARTY-NOTICES')
-}
-if ($Variant -eq 'gui') {
-    foreach ($file in @('LICENSE', 'LICENSE-APACHE', 'NOTICE')) {
-        $notices["licenses/shadcn-nsh/$file"] = Join-Path $repo "ui/desktop/shadcn/$file"
-    }
-}
-$stage = Join-Path ([IO.Path]::GetTempPath()) ("yoke-package-$([guid]::NewGuid()).zip")
+$stage = Join-Path ([IO.Path]::GetTempPath()) "yoke-package-$([guid]::NewGuid())"
+New-Item -ItemType Directory -Path $stage | Out-Null
+$stagedAsset = Join-Path $stage $asset
 try {
-    $archive = [IO.Compression.ZipFile]::Open($stage, [IO.Compression.ZipArchiveMode]::Create)
-    try {
-        [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-            $archive, $binaryPath, "$program.exe", [IO.Compression.CompressionLevel]::Optimal
-        ) | Out-Null
-        foreach ($notice in $notices.GetEnumerator()) {
+    if ($Variant -eq 'cli') {
+        $archive = [IO.Compression.ZipFile]::Open($stagedAsset, [IO.Compression.ZipArchiveMode]::Create)
+        try {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                $archive, $notice.Value, $notice.Key, [IO.Compression.CompressionLevel]::Optimal
+                $archive, $binaryPath, 'yoke.exe', [IO.Compression.CompressionLevel]::Optimal
             ) | Out-Null
+            foreach ($notice in @('LICENSE', 'THIRD-PARTY-NOTICES')) {
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $archive, (Join-Path $repo $notice), $notice, [IO.Compression.CompressionLevel]::Optimal
+                ) | Out-Null
+            }
+        } finally {
+            $archive.Dispose()
         }
-    } finally {
-        $archive.Dispose()
+    } else {
+        $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
+        $compilerPath = if ($compiler) { $compiler.Source } else { Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe' }
+        if (-not (Test-Path -LiteralPath $compilerPath -PathType Leaf)) {
+            throw 'Install Inno Setup 6.3 or later to package the Windows desktop app.'
+        }
+        $setup = Join-Path $PSScriptRoot 'windows/yoke.iss'
+        $outputName = [IO.Path]::GetFileNameWithoutExtension($asset)
+        & $compilerPath /Qp "/DYokeVersion=$version" "/DYokeBinary=$binaryPath" "/O$stage" "/F$outputName" $setup
+        if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed with exit code $LASTEXITCODE." }
     }
     New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     $destination = Join-Path (Resolve-Path -LiteralPath $OutputDirectory).Path $asset
-    Move-Item -LiteralPath $stage -Destination $destination -Force
+    Move-Item -LiteralPath $stagedAsset -Destination $destination -Force
     $hash = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$destination.sha256", "$hash  $asset`n", [Text.UTF8Encoding]::new($false))
     $destination
     "$destination.sha256"
 } finally {
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage }
+    Remove-Item -LiteralPath $stage -Recurse -Force
 }
