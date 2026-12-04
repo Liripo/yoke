@@ -151,6 +151,7 @@ function compactTokens(count: number) {
 const commands = [
   { name: "/help", args: "", description: "查看命令" },
   { name: "/status", args: "", description: "查看会话状态和 token 用量" },
+  { name: "/compact", args: "", description: "压缩旧消息的模型上下文" },
   { name: "/new", args: "", description: "新建会话" },
   { name: "/resume", args: "[ID]", description: "恢复会话" },
   { name: "/skills", args: "", description: "选择或管理技能" },
@@ -700,6 +701,8 @@ function Chat() {
   let submitted = [...promptHistory];
   const historyIndex = signal<number | undefined>(undefined);
   const history = signal<Entry[]>([]);
+  const compacting = signal(false);
+  const compactedContext = signal<TurnResult["context"]>(undefined);
   const sessionUsage = computed(() => {
     const totals: Pick<TurnUsage, (typeof tokenUsageFields)[number][0]> = {};
     let partial = false;
@@ -716,7 +719,7 @@ function Chat() {
     }
     const { inputTokens, outputTokens } = totals;
     const tokens = inputTokens == null && outputTokens == null ? undefined : (inputTokens ?? 0) + (outputTokens ?? 0);
-    return { totals, tokens, partial, context };
+    return { totals, tokens, partial, context: compactedContext() ?? context };
   });
   const footerUsage = () => {
     const { tokens, partial } = sessionUsage();
@@ -1354,6 +1357,11 @@ function Chat() {
   });
 
   effect(() => {
+    if (!compacting()) return;
+    keymap.bind("escape", () => { conversation.interrupt(); }, { when: "always", overFocused: true });
+  });
+
+  effect(() => {
     if (!composerFocused() || composerSelected()) return;
     keymap.bind("ctrl+c", () => {}, { when: "always", overFocused: true, passThrough: true });
   });
@@ -1385,7 +1393,7 @@ function Chat() {
         if (picker() === pending) picker.set({ kind: "resume", sessions: saved });
         return;
       }
-      const { messages } = await (request === "new"
+      const { messages, context } = await (request === "new"
         ? conversation.openSession()
         : conversation.openSession(request.id));
       followTranscript = true;
@@ -1395,6 +1403,7 @@ function Chat() {
         const inSession = new Set(sessionPrompts);
         submitted = [...promptHistory.filter((prompt) => !inSession.has(prompt)), ...sessionPrompts];
         historyIndex.set(undefined);
+        compactedContext.set(context);
         history.set(messages.map(({ prompt, reply, reasoning, tools, trace, context, usage }) => ({
           kind: "message", prompt, reply, reasoning: reasoning ?? undefined, tools, trace, context, usage: usage ?? undefined,
         })));
@@ -1435,7 +1444,8 @@ function Chat() {
     }
     if (context) {
       const capacity = context.windowTokens == null ? "" : ` / ${compactTokens(context.windowTokens)}`;
-      lines.push(`最近一轮上下文：${context.estimated ? "≈" : ""}${compactTokens(context.usedTokens)}${capacity} token`);
+      const label = compactedContext() ? "压缩后上下文" : "最近一轮上下文";
+      lines.push(`${label}：${context.estimated ? "≈" : ""}${compactTokens(context.usedTokens)}${capacity} token`);
     }
     return lines.join("\n");
   }
@@ -1452,6 +1462,10 @@ function Chat() {
       }
       case "/status":
         return args.length ? "用法：/status" : statusSummary();
+      case "/compact":
+        if (args.length) return "用法：/compact";
+        void compactContext();
+        return;
       case "/effort":
       case "/reasoning": {
         if (!args.length) {
@@ -1508,10 +1522,32 @@ function Chat() {
     }
   }
 
+  async function compactContext() {
+    const selected = model();
+    const turnEffort = effort();
+    compacting.set(true);
+    try {
+      const context = await conversation.compact(
+        selected?.model ?? "", permission().value, selected?.provider ?? undefined,
+        turnEffort === "default" ? undefined : turnEffort,
+      );
+      if (context) compactedContext.set(context);
+      addEntry({
+        kind: "command", prompt: "/compact",
+        reply: context ? "已压缩上下文。" : "未生成新的上下文摘要。",
+      });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      status.set({ kind: "notice", tone: "error", message: `压缩上下文失败 · ${message}` });
+    } finally {
+      compacting.set(false);
+    }
+  }
+
   async function submitDraft() {
     const submittedDuringTurn = busy();
     const text = await composer?.value();
-    if (text === undefined || locked()) return;
+    if (text === undefined || locked() || compacting()) return;
     edit(text);
     if (mention() && selectedChoice()) {
       completeChoice();
@@ -1549,7 +1585,7 @@ function Chat() {
 
   async function send(prompt: string, submittedDuringTurn = busy()) {
     const line = prompt.trim();
-    if (locked()) return;
+    if (locked() || compacting()) return;
     const skill = /^\/skills\s+(\S+)(?:\s+([\s\S]*))?$/.exec(line);
     const localCommand = line.startsWith("/") && !skill;
     const task = skill ? skill[2] || `使用 ${skill[1]} 技能。` : prompt;
@@ -1633,6 +1669,7 @@ function Chat() {
           reportedEffort.set(actualEffort ?? undefined);
         }
         const message = [warning, historyWarning].filter(Boolean).join(" · ");
+        if (reply != null) compactedContext.set(undefined);
         status.set(message ? { kind: "notice", tone: "warning", message } : { kind: "ready" });
       });
     } catch (error: unknown) {
@@ -1712,6 +1749,9 @@ function Chat() {
           <Text class={approval() ? "px-2 shrink-0 truncate text-warning" : "px-2 shrink-0 truncate text-muted-foreground"}>
             {[workStatus(), draftHint() ?? (waitingFollowUps().length ? "补充消息待处理" : "")].filter(Boolean).join(" · ")}
           </Text>
+        </If>
+        <If when={compacting()}>
+          <Text class="px-2 shrink-0 text-muted-foreground">正在压缩上下文… · Esc 取消</Text>
         </If>
         <If when={notice() !== undefined}>
           <Text class={`px-2 ${noticeColor()}`}>{notice()?.message}</Text>

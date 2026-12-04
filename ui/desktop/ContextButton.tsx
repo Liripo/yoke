@@ -3,7 +3,7 @@ import type { Conversation } from "yoke/native";
 
 import { SelectableContent } from "./SelectableContent";
 import { colors } from "./shadcn/theme";
-import { IconButton } from "./shadcn/ui/button";
+import { Button, IconButton } from "./shadcn/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "./shadcn/ui/popover";
 import { desktopColors } from "./theme";
 import { compactTokens, formatCount, formatTokens } from "./token-usage";
@@ -15,6 +15,11 @@ export function ContextButton(props: {
   hasMessages: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  canCompact: boolean;
+  compacting: boolean;
+  compacted: boolean;
+  compactionFeedback: string;
+  onCompact: () => void;
 }) {
   const percent = () => {
     const { usedTokens, windowTokens } = props.usage ?? {};
@@ -107,9 +112,25 @@ export function ContextButton(props: {
                     </View>
                   )}
                 </Each>
-                <Text class="text-xs text-muted-foreground">最近一次模型回复{parts().length ? " · 分类按文本估算" : ""}</Text>
+                <Text class="text-xs text-muted-foreground">
+                  {props.compacted ? "压缩后估算" : `最近一次模型回复${parts().length ? " · 分类按文本估算" : ""}`}
+                </Text>
               </>
             )}
+          </If>
+          <If when={props.hasMessages}>
+            <Button
+              testID="compact-context"
+              variant="outline"
+              size="sm"
+              disabled={!props.canCompact}
+              onPress={props.onCompact}
+            >
+              {props.compacting ? "正在压缩… · Esc 取消" : "立即压缩"}
+            </Button>
+          </If>
+          <If when={props.compactionFeedback}>
+            <Text class="text-xs text-muted-foreground">{props.compactionFeedback}</Text>
           </If>
         </View>
       </PopoverContent>

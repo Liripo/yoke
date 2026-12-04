@@ -29,6 +29,7 @@ pub(crate) struct AgentModel {
     model: DynModel<Completion>,
     api: ProviderApi,
     context_window: Option<u64>,
+    spec: ModelSpec,
     reasoning: Option<ReasoningSupport>,
     session_key: Option<String>,
 }
@@ -174,10 +175,22 @@ impl AgentModel {
         };
         let reasoning =
             listed.or_else(|| endpoint_reasoning(api, endpoint.as_ref(), model.id(), spec));
+        let spec = spec.cloned().unwrap_or_else(|| {
+            let vendor = match api {
+                ProviderApi::AnthropicMessages => "anthropic",
+                ProviderApi::Gemini => "gcp.gemini",
+                _ => "openai",
+            };
+            ModelSpec::new(
+                ProviderId::catalog(vendor).expect("known provider"),
+                model.id().unwrap_or_default(),
+            )
+        });
         Ok(Self {
             model,
             api,
             context_window,
+            spec,
             reasoning,
             session_key: uses_session.then_some(session_key),
         })
@@ -185,6 +198,21 @@ impl AgentModel {
 
     pub(super) fn context_window(&self) -> Option<u64> {
         self.context_window
+    }
+
+    pub(super) fn input_limit(&self) -> Option<u64> {
+        match (self.context_window, self.spec.input_limit().map(u64::from)) {
+            (Some(window), Some(limit)) => Some(window.min(limit)),
+            (window, limit) => window.or(limit),
+        }
+    }
+
+    pub(super) fn summary_spec(&self) -> ModelSpec {
+        let mut spec = self.spec.clone();
+        spec.context_window = self
+            .context_window
+            .and_then(|window| u32::try_from(window).ok());
+        spec
     }
 
     fn choices(&self) -> Vec<ReasoningChoice> {

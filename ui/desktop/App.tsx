@@ -61,6 +61,7 @@ type ComposerPopup = "model" | "context" | StatsPopover;
 
 type Activity =
   | { kind: "idle" }
+  | { kind: "compacting" }
   | { kind: "opening" }
   | { kind: "switching-project" | "managing-project" }
   | { kind: "picking-attachments" }
@@ -134,6 +135,8 @@ function Chat() {
   const activeId = signal<string | undefined>(undefined);
   const messages = signal<Message[]>([]);
   const stats = computed(() => sessionStats(messages()));
+  const compactedContext = signal<Message["context"]>(undefined);
+  const compactionFeedback = signal("");
   const streamingTrace = signal<TraceItem[]>([]);
   const openProcesses = signal(new Set<number>());
   const transcriptHeight = signal(0);
@@ -394,11 +397,13 @@ function Chat() {
     projectDrafts?.delete(id);
   }
 
-  function showSession(id: string | undefined, exchanges: Message[]) {
+  function showSession(id: string | undefined, exchanges: Message[], context?: Message["context"]) {
     activeId.set(id);
     workspaceFile.set(undefined);
     workspaceUrl.set(undefined);
     messages.set(exchanges);
+    compactedContext.set(context);
+    compactionFeedback.set("");
     openProcesses.set(new Set());
     visibleTurn.set(0);
     transcriptAtEnd.set(true);
@@ -413,7 +418,7 @@ function Chat() {
     editingModel.set(false);
   }
 
-  function activateConversation(next: Conversation, independent: boolean, sessionId?: string, exchanges: Message[] = []) {
+  function activateConversation(next: Conversation, independent: boolean, sessionId?: string, opened?: Awaited<ReturnType<Conversation["openSession"]>>) {
     rememberDraft();
     refreshId += 1;
     conversation = next;
@@ -424,7 +429,7 @@ function Chat() {
       discovered.set(new Map());
       sessions.set([]);
       historyError.set("");
-      showSession(sessionId, exchanges);
+      showSession(sessionId, opened?.messages ?? [], opened?.context);
     });
     if (sessionId !== undefined) transcript?.scrollToEnd({ animated: false });
     if (!independent) void refreshSessions();
@@ -514,7 +519,7 @@ function Chat() {
       const opened = sessionId === undefined ? undefined : await next.openSession(sessionId);
       projectError.set("");
       animateSidebar();
-      activateConversation(next, false, sessionId, opened?.messages);
+      activateConversation(next, false, sessionId, opened);
       changed = true;
       if (directory === undefined) await reloadProjects();
     } catch (error: unknown) {
@@ -536,7 +541,7 @@ function Chat() {
     try {
       const next = new Conversation(undefined, undefined, { sessionId: id });
       const opened = id === undefined ? undefined : await next.openSession(id);
-      activateConversation(next, true, id, opened?.messages);
+      activateConversation(next, true, id, opened);
     } catch (error: unknown) {
       notice.set({ kind: "error", message: `无法打开聊天。 ${errorMessage(error)}` });
     } finally {
@@ -668,7 +673,7 @@ function Chat() {
       const opened = await conversation.openSession(id);
       if (id !== activeId()) rememberDraft();
       batch(() => {
-        showSession(id, opened.messages);
+        showSession(id, opened.messages, opened.context);
         activity.set({ kind: "idle" });
       });
       transcript?.scrollToEnd({ animated: false });
@@ -724,6 +729,7 @@ function Chat() {
       streamingTrace.set([]);
       draft.set(emptyDraft);
       notice.set(undefined);
+      compactionFeedback.set("");
     });
     transcript?.scrollToEnd({ animated: false });
 
@@ -760,6 +766,7 @@ function Chat() {
       batch(() => {
         streamingTrace.set([]);
         const { reply } = result;
+        if (reply != null) compactedContext.set(undefined);
         messages.update((items) => [...items, {
           prompt: displayPrompt, reply, reasoning: result.reasoning, tools: result.tools,
           trace: result.trace, context: result.context, usage: result.usage,
@@ -788,8 +795,31 @@ function Chat() {
     composer?.focus();
   }
 
+  async function compactContext() {
+    if (busy()) return;
+    const selected = model();
+    const provider = selected?.route === "explicit" ? selected.option.provider ?? "" : undefined;
+    activity.set({ kind: "compacting" });
+    compactionFeedback.set("");
+    try {
+      const context = await conversation.compact(
+        selected?.option.model ?? "", permission().value, provider, effort(),
+      );
+      if (context) compactedContext.set(context);
+      compactionFeedback.set(context ? "已压缩上下文。" : "未生成新的上下文摘要。");
+    } catch (error: unknown) {
+      compactionFeedback.set(`压缩上下文失败 · ${errorMessage(error)}`);
+    } finally {
+      activity.set({ kind: "idle" });
+    }
+  }
+
   function stop() {
     const turn = activity();
+    if (turn.kind === "compacting") {
+      conversation.interrupt();
+      return;
+    }
     if (turn.kind === "sending" && conversation.interrupt()) {
       activity.set({ ...turn, kind: "stopping", approvals: [] });
     }
@@ -906,14 +936,14 @@ function Chat() {
   }
 
   effect(() => {
-    if (busy()) {
+    if (busy() && activity().kind !== "compacting") {
       batch(() => {
         composerPopup.set(undefined);
         projectMenu.set(undefined);
         editingModel.set(false);
       });
     }
-    if (runningTurn()?.kind === "sending") {
+    if (runningTurn()?.kind === "sending" || activity().kind === "compacting") {
       keymap.bind(desktopShortcuts.stop, stop, { when: "always", overFocused: true });
     }
   });
@@ -1303,10 +1333,15 @@ function Chat() {
 
               <View class="min-w-0 flex-row shrink items-center justify-end gap-1">
                 <ContextButton
-                  usage={stats().context}
+                  usage={compactedContext() ?? stats().context}
                   hasMessages={messages().length > 0}
                   open={composerPopup() === "context"}
                   onOpenChange={(open) => changeComposerPopup("context", open)}
+                  canCompact={!busy()}
+                  compacting={activity().kind === "compacting"}
+                  compacted={compactedContext() !== undefined}
+                  compactionFeedback={compactionFeedback()}
+                  onCompact={() => { void compactContext(); }}
                 />
                 <Popover
                   open={composerPopup() === "model"}

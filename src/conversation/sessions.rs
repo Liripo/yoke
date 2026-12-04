@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::agent::{ToolActivity, TraceItem, TurnMetrics};
+use crate::agent::{ContextCheckpoint, ToolActivity, TraceItem, TurnMetrics};
 
 use super::usage::{TurnUsage, UsageDay};
 use super::{ContextUsage, Project};
@@ -83,11 +83,22 @@ pub struct Exchange {
 #[derive(JsObject)]
 pub struct OpenedSession {
     pub messages: Vec<Exchange>,
+    /// Estimated model context immediately after a manually saved compaction.
+    #[prop(skip_none)]
+    pub context: Option<ContextUsage>,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct SavedContext {
+    pub checkpoint: ContextCheckpoint,
+    pub after_turns: usize,
+    pub usage: Option<ContextUsage>,
 }
 
 #[derive(Default)]
 pub(super) struct Transcript {
     pub messages: Vec<Exchange>,
+    pub context: Option<SavedContext>,
     saved: Option<SavedSession>,
     project_generation: Option<i64>,
     provider_session_key: Option<String>,
@@ -101,6 +112,7 @@ struct SavedSession {
 const LOG: &str = "yoke";
 const IDENTITY: &str = "yoke.session";
 const TURN: &str = "yoke.turn";
+const CONTEXT: &str = "yoke.context";
 const MAX_USAGE_DAYS: usize = 52 * 7;
 
 #[derive(Deserialize, Serialize)]
@@ -515,8 +527,19 @@ impl<'a> SessionStore<'a> {
                 completed_at_ms: meta.and_then(|meta| meta.completed_at_ms),
             });
         }
+        let completed = messages
+            .iter()
+            .filter(|exchange| exchange.reply.is_some())
+            .count();
+        let context = conversation
+            .asides()
+            .find_map(|(_, aside)| aside.read::<SavedContext>(CONTEXT))
+            .filter(|saved| {
+                saved.checkpoint.turns <= saved.after_turns && saved.after_turns <= completed
+            });
         Ok(Transcript {
             messages,
+            context,
             project_generation: Some(generation),
             provider_session_key: Some(
                 identity
@@ -607,6 +630,19 @@ impl<'a> SessionStore<'a> {
                 Aside::new(TURN, Author::rig(), serde_json::to_value(meta)?).after(Some(id)),
             );
             order = order.saturating_add(1);
+        }
+        if let Some(context) = &transcript.context {
+            let existing = conversation
+                .asides()
+                .find_map(|(id, aside)| Some((id, aside.read::<SavedContext>(CONTEXT)?)));
+            if existing.as_ref().is_none_or(|(_, saved)| saved != context) {
+                let aside = Aside::new(CONTEXT, Author::rig(), serde_json::to_value(context)?);
+                if let Some((id, _)) = existing {
+                    conversation.replace_aside(id, aside);
+                } else {
+                    conversation.add_aside(aside);
+                }
+            }
         }
         rig_memory::save(&store, LOG, &mut conversation)?;
         transcript.project_generation = Some(generation);

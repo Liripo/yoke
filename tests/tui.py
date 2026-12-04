@@ -1278,6 +1278,95 @@ def exercise_reasoning(terminal, cli, endpoint):
         cli.reply_text = REPLY
 
 
+def exercise_compaction(tmux, binary, root):
+    root.mkdir()
+    cli = VERIFY["Cli"](binary, root, [])
+    terminal = Terminal(tmux, cli, root / "tmux.sock")
+    old = "History marker " + "retained source context " * 900
+    older_prompt = root / "older-prompt.txt"
+    older_prompt.write_text(old.rstrip(), encoding="utf-8")
+    recent = "Recent turn marker"
+    summary = "The old turn established the project requirements."
+
+    class CompactResponses(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            prompt = json.dumps(request.get("input"), ensure_ascii=False)
+            summarizing = "<conversation>" in prompt or "<previous-summary>" in prompt
+            cli.requests.append((summarizing, prompt))
+            if not summarizing and "Overflow marker" in prompt and summary not in prompt:
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"code":"context_length_exceeded","message":"context length exceeded"}}')
+                return
+            if summarizing:
+                require(not request.get("tools"), "a summary request exposed tools")
+            index = len(cli.requests)
+            text = summary if summarizing else REPLY
+            item = {"id": f"msg_{index}", "type": "message", "role": "assistant",
+                    "status": "completed", "content": [{"type": "output_text", "text": text, "annotations": []}]}
+            response = {"id": f"resp_{index}", "object": "response", "created_at": 0,
+                        "status": "completed", "model": request["model"], "tools": [],
+                        "output": [item], "usage": {"input_tokens": 20, "output_tokens": 4}}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            payload = json.dumps({"type": "response.completed", "sequence_number": 0, "response": response})
+            self.wfile.write(f"event: response.completed\ndata: {payload}\n\n".encode())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), CompactResponses) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            cli.legacy_config(f"http://127.0.0.1:{server.server_port}")
+            sessions = cli.config.parent / "sessions"
+            for mode in ("manual", "auto", "overflow"):
+                cli.requests.clear()
+                previous_logs = set(sessions.glob("*/logs/yoke.jsonl"))
+                if mode == "auto":
+                    with cli.config.open("a", encoding="utf-8") as config:
+                        config.write('context_windows = { "legacy-model" = 4096 }\n')
+                elif mode == "overflow":
+                    cli.legacy_config(f"http://127.0.0.1:{server.server_port}")
+                terminal.start()
+                terminal.expect_ready()
+                terminal.run("load-buffer", "-b", "compaction-test", str(older_prompt))
+                terminal.run("paste-buffer", "-d", "-p", "-b", "compaction-test")
+                terminal.key("Enter")
+                terminal.expect_ready(requests=1)
+                terminal.submit(recent)
+                terminal.expect_ready(requests=3 if mode == "auto" else 2)
+                if mode == "manual":
+                    terminal.submit("/compact")
+                    terminal.expect("已压缩上下文。", requests=3)
+                    terminal.submit("/resume")
+                    terminal.expect("恢复会话")
+                    terminal.key("Enter")
+                    terminal.expect("Recent turn marker", absent="已压缩上下文。")
+                terminal.submit("Overflow marker" if mode == "overflow" else "Continue after compaction")
+                terminal.expect_ready(requests=5 if mode == "overflow" else 4)
+                summaries = [prompt for compact, prompt in cli.requests if compact]
+                require(len(summaries) == 1 and "History marker" in summaries[0],
+                        f"{mode} did not summarize the old turn exactly once")
+                _, latest = cli.requests[-1]
+                require(summary in latest and recent in latest and "History marker" not in latest,
+                        f"{mode} sent an incorrect model context")
+                logs = set(sessions.glob("*/logs/yoke.jsonl")) - previous_logs
+                require(len(logs) == 1, f"{mode} did not keep a single saved session")
+                saved = logs.pop().read_text(encoding="utf-8")
+                require("History marker" in saved and "yoke.context" in saved,
+                        f"{mode} did not save both the transcript and summary")
+                terminal.close()
+        finally:
+            server.shutdown()
+            worker.join()
+            terminal.close()
+
+
 def exercise_turn_trace(tmux, binary, root):
     root.mkdir()
     cli = VERIFY["Cli"](binary, root, [])
@@ -1763,6 +1852,7 @@ def main():
             exercise_model_review(tmux, binary, root / "model-review")
             exercise_persistent_prompt_history(tmux, binary, root / "prompt-history")
             exercise_turn_trace(tmux, binary, root / "turn-trace")
+            exercise_compaction(tmux, binary, root / "compaction")
             exercise_linked_skills(tmux, binary, root / "linked-skills")
             with VERIFY["responses_server"](cli.requests, cli) as endpoint:
                 exercise_clipboard(terminal, cli, endpoint)

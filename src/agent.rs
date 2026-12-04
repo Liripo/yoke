@@ -18,6 +18,7 @@ use rig_core::{
     },
     streaming::{Item, StreamEvent},
 };
+use rig_memory::estimate_message_tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -29,10 +30,13 @@ use crate::permissions::{
     InteractivePermissions, Permissions, ToolApproval, ToolOutcome, ToolPolicy, ToolResult, ToolSet,
 };
 
+mod compaction;
 mod metrics;
 mod model;
 mod trace;
 
+use compaction::{Compaction, settings as compaction_settings};
+pub(crate) use compaction::{ContextCheckpoint, ContextHistory, ContextTurn};
 use metrics::message_tokens;
 pub use metrics::{ContextBreakdown, ContextUsage, TurnMetrics};
 pub(crate) use model::AgentModel;
@@ -55,8 +59,7 @@ pub struct AgentConfig {
 pub struct Agent {
     model: AgentModel,
     tools: ToolSet,
-    messages: Vec<Arc<Message>>,
-    message_tokens: u64,
+    pub(crate) history: ContextHistory,
     context_window: Option<u64>,
     reasoning: Option<Reasoning>,
     approvals: Option<(String, Arc<ApprovalRelay>)>,
@@ -165,8 +168,7 @@ impl Agent {
                 ToolPolicy::Interactive(InteractivePermissions::ApproveForMe)
             ),
             tools: ToolSet::new(policy, workspace).context("open workspace tools")?,
-            messages: Vec::new(),
-            message_tokens: 0,
+            history: ContextHistory::default(),
             context_window,
             reasoning,
             approvals,
@@ -185,7 +187,6 @@ impl Agent {
         let prompt = crate::skills::expand_prompt(self.tools.workspace(), None, prompt)?;
         self.complete(
             Message::user(prompt),
-            &[],
             CancellationToken::new(),
             on_progress,
             None,
@@ -200,7 +201,6 @@ impl Agent {
         &mut self,
         prompt: &str,
         user_request: &str,
-        seed: &[(String, String)],
         attachments: Vec<Attachment>,
         cancellation: CancellationToken,
         updates: &mut TurnObserver<'_>,
@@ -241,7 +241,6 @@ impl Agent {
         }
         self.complete(
             Message::User { content },
-            seed,
             cancellation,
             None,
             Some(updates),
@@ -254,7 +253,6 @@ impl Agent {
     async fn complete(
         &mut self,
         message: Message,
-        seed: &[(String, String)],
         cancellation: CancellationToken,
         on_progress: Option<fn(AgentProgress)>,
         mut updates: Option<&mut TurnObserver<'_>>,
@@ -267,22 +265,15 @@ impl Agent {
             Steered,
         }
 
-        let mut messages = self.messages.clone();
-        if messages.is_empty() {
-            messages.extend(seed.iter().map(|(role, text)| {
-                Arc::new(if role == "assistant" {
-                    Message::assistant(text)
-                } else {
-                    Message::user(text)
-                })
-            }));
-        }
-        messages.push(Arc::new(message));
+        let mut history = self.history.clone();
+        let mut messages = vec![Arc::new(message)];
         let definitions = self.tools.definitions();
-        let preamble = match self.tools.shell_approval_instructions() {
-            Some(instructions) => format!("{PREAMBLE}\n\n{instructions}"),
-            None => PREAMBLE.to_owned(),
-        };
+        let preamble = self.preamble();
+        let overhead = ContextBreakdown::measure(&preamble, &definitions, 0);
+        let input_limit = self.model.input_limit();
+        let settings = compaction_settings(input_limit);
+        let mut auto_checked = false;
+        let mut overflow_retried = false;
         let mut totals = UsageTotals::default();
         let mut metrics = TurnMetrics::default();
         let mut reasoning_parts = Vec::new();
@@ -315,19 +306,38 @@ impl Agent {
                     max_iterations: MAX_ITERATIONS,
                 });
             }
-            let (last, history) = messages.split_last().expect("a turn starts with input");
+            if updates.is_some()
+                && !auto_checked
+                && let Some(limit) = input_limit
+            {
+                let tokens = overhead.system_tokens
+                    + overhead.tool_tokens
+                    + history
+                        .messages()
+                        .chain(messages.iter().cloned())
+                        .map(|message| estimate_message_tokens(&message))
+                        .sum::<u64>();
+                if settings.should_compact(tokens, limit) {
+                    auto_checked = true;
+                    // The estimate leaves room to try the original request if summarization fails.
+                    let _ = history
+                        .compact(&self.model, &messages, Compaction::NearLimit, &cancellation)
+                        .await;
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                }
+            }
+            let (last, earlier) = messages.split_last().expect("a turn starts with input");
             let request = CompletionRequest::new(last.as_ref().clone())
                 .preamble(preamble.as_str())
-                .messages(history.iter().cloned())
+                .messages(history.messages().chain(earlier.iter().cloned()))
                 .tools(definitions.clone());
             let model_start = Instant::now();
             let mut first_token = None;
-            let mut stream = self
-                .model
-                .stream(request, self.reasoning)
-                .map_err(provider_error)?;
             let mut trace = ResponseTrace::default();
             let finish = async {
+                let mut stream = self.model.stream(request, self.reasoning)?;
                 if let Some(post) = updates.as_deref_mut() {
                     let mut pending = if reasoning_parts.is_empty() {
                         String::new()
@@ -377,9 +387,26 @@ impl Agent {
                 Sample::Interrupted => return Ok(None),
                 Sample::Steered => continue,
             };
-            let response = response
-                .context("模型服务回复超时，请重试。")?
-                .map_err(provider_error)?;
+            let response = match response.context("模型服务回复超时，请重试。")? {
+                Ok(response) => response,
+                Err(error) if updates.is_some() && error.report().is_context_overflow() => {
+                    if !overflow_retried {
+                        overflow_retried = true;
+                        if history
+                            .compact(&self.model, &messages, Compaction::Overflow, &cancellation)
+                            .await
+                            .context("模型上下文超出上限，压缩失败。")?
+                        {
+                            continue;
+                        }
+                        if cancellation.is_cancelled() {
+                            return Ok(None);
+                        }
+                    }
+                    bail!("模型上下文超出上限，请缩短当前消息或开始新会话。");
+                }
+                Err(error) => return Err(provider_error(error)),
+            };
             ensure!(!response.stop().is_failure(), "模型服务未能完成回复。");
             metrics.record_response(model_start, first_token, model_end, &response.usage);
             totals.record(&response.usage);
@@ -521,15 +548,11 @@ impl Agent {
                 if let Some(post) = updates.as_deref_mut() {
                     trace.finish_answer(post);
                 }
-                let context = updates.is_some().then(|| {
-                    self.message_tokens += messages[self.messages.len()..]
-                        .iter()
-                        .map(|message| message_tokens(message))
-                        .sum::<u64>();
-                    ContextBreakdown::measure(&preamble, &definitions, self.message_tokens)
-                        .snapshot(&response.usage, self.context_window)
-                });
-                self.messages = messages;
+                history.push(messages);
+                let context = updates
+                    .is_some()
+                    .then(|| self.context_usage(&history, &response.usage));
+                self.history = history;
                 let usage = (totals.tokens.input_tokens.is_some()
                     || totals.tokens.output_tokens.is_some()
                     || totals.tokens.reasoning_tokens.is_some())
@@ -555,6 +578,38 @@ impl Agent {
             messages.push(Arc::new(Message::tool_results(results)));
         }
         bail!("Reached the tool-call limit ({MAX_ITERATIONS}).")
+    }
+
+    fn preamble(&self) -> String {
+        match self.tools.shell_approval_instructions() {
+            Some(instructions) => format!("{PREAMBLE}\n\n{instructions}"),
+            None => PREAMBLE.to_owned(),
+        }
+    }
+
+    fn context_usage(&self, history: &ContextHistory, usage: &Usage) -> ContextUsage {
+        let tokens = history
+            .messages()
+            .map(|message| message_tokens(&message))
+            .sum();
+        ContextBreakdown::measure(&self.preamble(), &self.tools.definitions(), tokens)
+            .snapshot(usage, self.context_window)
+    }
+
+    pub(crate) async fn compact_history(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(ContextHistory, ContextUsage)>> {
+        let mut history = self.history.clone();
+        if history
+            .compact(&self.model, &[], Compaction::Manual, cancellation)
+            .await?
+        {
+            let usage = self.context_usage(&history, &Usage::default());
+            Ok(Some((history, usage)))
+        } else {
+            Ok(None)
+        }
     }
 }
 

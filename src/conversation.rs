@@ -22,14 +22,15 @@ use std::{
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use nsh_core::prelude::{Callback, Instance, JsObject, class};
+use rig_core::completion::Message;
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub use crate::agent::ContextUsage;
 use crate::agent::{
-    Agent, AgentModel, Attachment, ModelReasoning, ToolActivity, ToolStage, TraceItem, TraceKind,
-    TurnMetrics, TurnObserver, TurnUpdate,
+    Agent, AgentModel, Attachment, ContextHistory, ContextTurn, ModelReasoning, ToolActivity,
+    ToolStage, TraceItem, TraceKind, TurnMetrics, TurnObserver, TurnUpdate,
 };
 use crate::config::{
     ModelCatalog, ProviderSettings, TerminalProject, config_path, config_revision,
@@ -44,8 +45,8 @@ use approvals::{ActivityGuard, ApprovalDecision, ApprovalPrompt, ApprovalRelay};
 use git::{GitDiff, GitStatus};
 use model_cache::ModelDiscovery;
 use sessions::{
-    Exchange, OpenedSession, ProjectCatalog, RecentSession, SessionStore, SessionSummary,
-    Transcript,
+    Exchange, OpenedSession, ProjectCatalog, RecentSession, SavedContext, SessionStore,
+    SessionSummary, Transcript,
 };
 use turn_input::{FollowUp, TurnInput};
 use usage::{TurnUsage, UsageDay};
@@ -165,6 +166,12 @@ enum Request {
         id: Option<String>,
         activity: ActivityGuard,
         reply: oneshot::Sender<Result<OpenedSession>>,
+    },
+    Compact {
+        settings: Settings,
+        cancellation: CancellationToken,
+        activity: ActivityGuard,
+        reply: oneshot::Sender<Result<Option<ContextUsage>>>,
     },
 }
 
@@ -720,6 +727,46 @@ impl Conversation {
             .map_err(|err| format!("无法打开会话。{err:#}"))
     }
 
+    /// Summarize older completed turns and return the new estimated context, if any was compacted.
+    pub async fn compact(
+        this: Instance<Self>,
+        model: String,
+        permissions: String,
+        provider: Option<String>,
+        reasoning: Option<String>,
+    ) -> Result<Option<ContextUsage>, String> {
+        let settings = Settings {
+            model: (!model.is_empty()).then_some(model),
+            provider,
+            permissions: InteractivePermissions::from_str(&permissions, false)?,
+            reasoning,
+            config_revision: config_revision(),
+        };
+        let (requests, approvals) = this.with(|conversation| {
+            (
+                conversation.requests.clone(),
+                conversation.approvals.clone(),
+            )
+        });
+        let cancellation = CancellationToken::new();
+        let (activity, _events) =
+            approvals.begin_turn(cancellation.clone(), Arc::new(TurnInput::default()))?;
+        let (reply, result) = oneshot::channel();
+        requests
+            .send(Request::Compact {
+                settings,
+                cancellation,
+                activity,
+                reply,
+            })
+            .await
+            .map_err(|_| "会话已结束。")?;
+        result
+            .await
+            .map_err(|_| "会话已结束。")?
+            .map_err(|error| format!("{error:#}"))
+    }
+
     /// Run a conversation turn and deliver approval requests and progress to the supplied callbacks.
     pub async fn send(
         this: Instance<Self>,
@@ -848,8 +895,8 @@ struct ActiveAgent {
 #[derive(Default)]
 struct Session {
     agent: Option<ActiveAgent>,
-    // Within one process a replacement agent receives the expanded skill prompts.
-    history: Vec<(String, String)>,
+    // A replacement agent starts with completed turns and any saved context summary.
+    history: Vec<ContextTurn>,
     transcript: Transcript,
 }
 
@@ -860,15 +907,15 @@ impl Session {
             let Some(reply) = &exchange.reply else {
                 continue;
             };
-            history.push(("user".into(), exchange.prompt.clone()));
-            history.extend(
+            history.push(history_turn(
+                &exchange.prompt,
                 exchange
                     .trace
                     .iter()
                     .filter(|event| event.kind == TraceKind::User)
-                    .map(|event| ("user".into(), event.text.clone())),
-            );
-            history.push(("assistant".into(), reply.clone()));
+                    .map(|event| event.text.as_str()),
+                reply,
+            ));
         }
         Self {
             agent: None,
@@ -877,18 +924,12 @@ impl Session {
         }
     }
 
-    async fn infer(
+    async fn active_agent(
         &mut self,
-        prompt: &str,
-        user_request: &str,
-        attachments: Vec<Attachment>,
         settings: Settings,
         cwd: &Path,
         approvals: &Arc<ApprovalRelay>,
-        cancellation: &CancellationToken,
-        updates: &mut TurnObserver<'_>,
-        input: &TurnInput,
-    ) -> Result<Option<InferredReply>> {
+    ) -> Result<&mut ActiveAgent> {
         if self
             .agent
             .as_ref()
@@ -896,7 +937,7 @@ impl Session {
         {
             self.agent = None;
         }
-        let active = match &mut self.agent {
+        Ok(match &mut self.agent {
             Some(active) => active,
             slot @ None => {
                 static NEXT_AGENT: AtomicU64 = AtomicU64::new(1);
@@ -911,28 +952,51 @@ impl Session {
                     _ => load_provider_config(settings.provider.clone(), model, cwd.to_owned())?.0,
                 };
                 let provider_session_key = self.transcript.provider_session_key();
-                let agent = tokio::select! {
-                    biased;
-                    _ = cancellation.cancelled() => return Ok(None),
-                    agent = Agent::start_interactive(
-                        config, settings.permissions, settings.reasoning.as_deref(), &id, provider_session_key,
-                        approvals.clone(),
-                    ) => {
-                        agent.context("start yoke agent")?
-                    }
-                };
+                let mut agent = Agent::start_interactive(
+                    config,
+                    settings.permissions,
+                    settings.reasoning.as_deref(),
+                    &id,
+                    provider_session_key,
+                    approvals.clone(),
+                )
+                .await
+                .context("start yoke agent")?;
+                let checkpoint = self
+                    .transcript
+                    .context
+                    .as_ref()
+                    .map(|saved| saved.checkpoint.clone());
+                agent.history = ContextHistory::restore(&self.history, checkpoint);
                 slot.insert(ActiveAgent {
                     settings,
                     id,
                     agent,
                 })
             }
-        };
+        })
+    }
+
+    async fn infer(
+        &mut self,
+        prompt: &str,
+        user_request: &str,
+        attachments: Vec<Attachment>,
+        settings: Settings,
+        cwd: &Path,
+        approvals: &Arc<ApprovalRelay>,
+        cancellation: &CancellationToken,
+        updates: &mut TurnObserver<'_>,
+        input: &TurnInput,
+    ) -> Result<Option<InferredReply>> {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let active = self.active_agent(settings, cwd, approvals).await?;
         approvals.set_agent(&active.id);
         let outcome = Box::pin(active.agent.conversation_turn(
             prompt,
             user_request,
-            &self.history,
             attachments,
             cancellation.clone(),
             updates,
@@ -1080,10 +1144,27 @@ impl Session {
             metrics,
             follow_ups,
         } = inferred;
-        self.history.push(("user".into(), expanded));
-        self.history
-            .extend(follow_ups.into_iter().map(|text| ("user".into(), text)));
-        self.history.push(("assistant".into(), reply.clone()));
+        self.history.push(history_turn(
+            &expanded,
+            follow_ups.iter().map(String::as_str),
+            &reply,
+        ));
+        if let Some(checkpoint) = self
+            .agent
+            .as_ref()
+            .and_then(|active| active.agent.history.checkpoint.clone())
+            && self
+                .transcript
+                .context
+                .as_ref()
+                .is_none_or(|saved| saved.checkpoint != checkpoint)
+        {
+            self.transcript.context = Some(SavedContext {
+                checkpoint,
+                after_turns: self.history.len(),
+                usage: None,
+            });
+        }
         let completed_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -1117,6 +1198,42 @@ impl Session {
         })
     }
 
+    async fn compact(
+        &mut self,
+        settings: Settings,
+        cwd: &Path,
+        independent: bool,
+        approvals: &Arc<ApprovalRelay>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<ContextUsage>> {
+        if self.history.is_empty() {
+            return Ok(None);
+        }
+        let store = SessionStore::for_conversation(cwd, independent)?;
+        store.prepare_to_send(&mut self.transcript)?;
+        let active = self.active_agent(settings, cwd, approvals).await?;
+        let Some((history, usage)) = active.agent.compact_history(cancellation).await? else {
+            return Ok(None);
+        };
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        let checkpoint = history.checkpoint.clone().context("压缩未生成会话摘要。")?;
+        let previous = self.transcript.context.replace(SavedContext {
+            checkpoint,
+            after_turns: self.history.len(),
+            usage: Some(usage),
+        });
+        if let Err(error) = store.save(&mut self.transcript) {
+            self.transcript.context = previous;
+            return Err(error).context("无法保存会话摘要。");
+        }
+        if let Some(active) = &mut self.agent {
+            active.agent.history = history;
+        }
+        Ok(Some(usage))
+    }
+
     fn record_exchange(
         &mut self,
         store: &SessionStore<'_>,
@@ -1128,6 +1245,18 @@ impl Session {
             Err(error) => (None, Some(format!("无法保存会话。{error:#}"))),
         }
     }
+}
+
+fn history_turn<'a>(
+    prompt: &str,
+    follow_ups: impl Iterator<Item = &'a str>,
+    reply: &str,
+) -> ContextTurn {
+    std::iter::once(Message::user(prompt))
+        .chain(follow_ups.map(Message::user))
+        .chain(std::iter::once(Message::assistant(reply)))
+        .map(Arc::new)
+        .collect()
 }
 
 async fn run_session(
@@ -1158,6 +1287,23 @@ async fn run_session(
                 drop(activity);
                 let _ = reply.send(result);
             }
+            Request::Compact {
+                settings,
+                cancellation,
+                activity,
+                reply,
+            } => {
+                let result = Box::pin(session.compact(
+                    settings,
+                    &cwd,
+                    independent,
+                    &approvals,
+                    &cancellation,
+                ))
+                .await;
+                drop(activity);
+                let _ = reply.send(result);
+            }
             Request::List { reply } => {
                 let result = SessionStore::for_conversation(&cwd, independent)
                     .and_then(|store| store.list());
@@ -1177,6 +1323,12 @@ async fn run_session(
                     session = Session::restore(transcript);
                     OpenedSession {
                         messages: session.transcript.messages.clone(),
+                        context: session
+                            .transcript
+                            .context
+                            .as_ref()
+                            .filter(|saved| saved.after_turns == session.history.len())
+                            .and_then(|saved| saved.usage),
                     }
                 });
                 drop(activity);
