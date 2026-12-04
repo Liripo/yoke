@@ -1,9 +1,10 @@
 // A text field: `Input`, wearing the shared field well (`fieldLook` and `fieldText` in
 // `lib/field-look`) as a private `inputLook`.
 
-import type { InputStyle, ViewStyle } from "nsh";
+import type { InputRef, InputStyle, ViewStyle } from "nsh";
 import { signal, split } from "nsh";
 import { Input as BaseInput, type InputProps as BaseInputProps } from "nsh/base";
+import { Menu } from "nsh/desktop";
 
 import {
   fieldFrame,
@@ -58,7 +59,12 @@ export function Input(props: InputProps) {
     "onContentSizeChange",
     "onFocus",
     "onBlur",
+    "ref",
+    "onSelectionChange",
+    "onContextMenu",
   ]);
+  let input: InputRef | undefined;
+  let hasSelection = false;
   const focused = signal(false);
   const look = inputLook({
     variant: () => props.variant,
@@ -79,6 +85,27 @@ export function Input(props: InputProps) {
   return (
     <BaseInput
       {...rest}
+      ref={(node) => {
+        input = node;
+        if (typeof props.ref === "function") props.ref(node);
+      }}
+      onSelectionChange={(event) => {
+        hasSelection = event.start !== event.end;
+        props.onSelectionChange?.(event);
+      }}
+      onContextMenu={(event) => {
+        if (props.onContextMenu) return props.onContextMenu(event);
+        if (!input || props.disabled) return;
+        input.focus();
+        const copyable = hasSelection && !props.masked;
+        void Menu.popup([
+          { label: "剪切", role: "cut", disabled: props.readonly || !copyable },
+          { label: "复制", role: "copy", disabled: !copyable },
+          { label: "粘贴", role: "paste", disabled: props.readonly },
+          { type: "separator" },
+          { label: "全选", role: "selectAll" },
+        ], event.pagePosition);
+      }}
       onFocus={() => {
         focused.set(true);
         props.onFocus?.();

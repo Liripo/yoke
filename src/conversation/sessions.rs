@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::agent::{ToolActivity, TraceItem};
+use crate::agent::{ToolActivity, TraceItem, TurnMetrics};
 
 use super::usage::{TurnUsage, UsageDay};
 use super::{ContextUsage, Project};
@@ -71,6 +71,10 @@ pub struct Exchange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
     pub usage: Option<TurnUsage>,
+    /// Performance and cache samples recorded when the turn finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[prop(skip_none)]
+    pub metrics: Option<TurnMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
     pub completed_at_ms: Option<u64>,
@@ -86,6 +90,7 @@ pub(super) struct Transcript {
     pub messages: Vec<Exchange>,
     saved: Option<SavedSession>,
     project_generation: Option<i64>,
+    provider_session_key: Option<String>,
 }
 
 struct SavedSession {
@@ -96,6 +101,7 @@ struct SavedSession {
 const LOG: &str = "yoke";
 const IDENTITY: &str = "yoke.session";
 const TURN: &str = "yoke.turn";
+const MAX_USAGE_DAYS: usize = 52 * 7;
 
 #[derive(Deserialize, Serialize)]
 struct Identity {
@@ -103,6 +109,8 @@ struct Identity {
     title: String,
     #[serde(default)]
     independent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_session_key: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -110,6 +118,8 @@ struct TurnMeta {
     context: Option<ContextUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage: Option<TurnUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metrics: Option<TurnMetrics>,
     completed_at_ms: Option<u64>,
     order: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -287,7 +297,7 @@ impl<'a> SessionStore<'a> {
 
     pub(super) fn usage_by_day(&self, boundaries: &[u64]) -> Result<Vec<UsageDay>> {
         ensure!(
-            (2..=31).contains(&boundaries.len())
+            (2..=MAX_USAGE_DAYS + 1).contains(&boundaries.len())
                 && boundaries.windows(2).all(|pair| pair[0] < pair[1]),
             "用量日期范围无效。"
         );
@@ -474,6 +484,7 @@ impl<'a> SessionStore<'a> {
                     trace: meta.trace.clone(),
                     context: None,
                     usage: None,
+                    metrics: None,
                     completed_at_ms: None,
                 });
                 continue;
@@ -500,12 +511,19 @@ impl<'a> SessionStore<'a> {
                 trace: meta.map(|meta| meta.trace.clone()).unwrap_or_default(),
                 context: meta.and_then(|meta| meta.context),
                 usage: meta.and_then(|meta| meta.usage),
+                metrics: meta.and_then(|meta| meta.metrics),
                 completed_at_ms: meta.and_then(|meta| meta.completed_at_ms),
             });
         }
         Ok(Transcript {
             messages,
             project_generation: Some(generation),
+            provider_session_key: Some(
+                identity
+                    .provider_session_key
+                    .filter(|key| valid_id(key))
+                    .unwrap_or_else(|| id.into()),
+            ),
             saved: Some(SavedSession {
                 id: id.into(),
                 revision: conversation.revision(),
@@ -545,6 +563,7 @@ impl<'a> SessionStore<'a> {
                     workspace: self.workspace.to_vec(),
                     title: title(&first.prompt),
                     independent: self.independent,
+                    provider_session_key: transcript.provider_session_key.clone(),
                 };
                 conversation.add_aside(Aside::new(
                     IDENTITY,
@@ -573,6 +592,7 @@ impl<'a> SessionStore<'a> {
             let meta = TurnMeta {
                 context: exchange.context.clone(),
                 usage: exchange.usage,
+                metrics: exchange.metrics,
                 completed_at_ms: exchange.completed_at_ms,
                 order,
                 tools: exchange.tools.clone(),
@@ -706,6 +726,11 @@ impl<'a> SessionStore<'a> {
 }
 
 impl Transcript {
+    pub(super) fn provider_session_key(&mut self) -> &str {
+        self.provider_session_key
+            .get_or_insert_with(|| Uuid::new_v4().simple().to_string())
+    }
+
     fn check_generation(&self, record: Option<&ProjectRecord>) -> Result<i64> {
         let generation = active_generation(record)?;
         ensure!(
@@ -813,6 +838,7 @@ mod tests {
             trace: Vec::new(),
             context: None,
             usage: None,
+            metrics: None,
             completed_at_ms: None,
         }
     }
@@ -922,9 +948,15 @@ mod tests {
                 output_tokens: Some(10),
                 cached_input_tokens: Some(4),
                 reasoning_tokens: Some(2),
+                partial: false,
             }
         );
         assert_eq!(first.usage_by_day(&[1_000, 2_000]).unwrap()[0].turns, 1);
+        let calendar = (1..=365).map(|day| day * 1_000).collect::<Vec<_>>();
+        let history = first.usage_by_day(&calendar).unwrap();
+        assert_eq!(history.len(), 364);
+        assert_eq!(history[..2], days);
+        assert_eq!(history[363].turns, 0);
     }
 
     #[test]
@@ -1128,6 +1160,7 @@ mod tests {
             messages: vec![first.clone()],
             ..Transcript::default()
         };
+        let provider_session_key = transcript.provider_session_key().to_owned();
         store.save(&mut transcript).unwrap();
         let id = store.list().unwrap()[0].id.clone();
         let mut second = Transcript {
@@ -1139,10 +1172,24 @@ mod tests {
 
         let mut restored = scratch.store(b"/workspace").load(&id).unwrap();
         assert_eq!(restored.messages, [first.clone()]);
+        assert_eq!(restored.provider_session_key(), provider_session_key);
         let followup = Exchange {
             context: Some(ContextUsage {
                 used_tokens: 1_234,
                 window_tokens: Some(32_768),
+                breakdown: Some(crate::agent::ContextBreakdown {
+                    system_tokens: 20,
+                    tool_tokens: 100,
+                    message_tokens: 1_050,
+                }),
+                estimated: false,
+            }),
+            metrics: Some(TurnMetrics {
+                steps: 2,
+                model_ms: 1_200,
+                ttft_steps: 2,
+                ttft_ms: 300,
+                ..TurnMetrics::default()
             }),
             reasoning: Some("Model reasoning".into()),
             tools: vec![ToolActivity {

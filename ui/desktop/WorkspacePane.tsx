@@ -1,17 +1,24 @@
-import { batch, cleanup, Clipboard, computed, effect, List, signal, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, List, Scroll, signal, Text, View } from "nsh";
 import { Editor } from "nsh/base";
+import type { EditorRef } from "nsh/base";
+import { Menu } from "nsh/desktop";
 import type { Conversation } from "yoke/native";
 
 import { GitBranch, GitDiffView, GitPane, WorkspaceRefresh } from "./GitPane";
 import type { GitSelection } from "./GitPane";
+import { searchWithGoogle, SelectableContent } from "./SelectableContent";
+import { WebPreview } from "./WebPreview";
+import type { WorkspaceFileTarget } from "./workspace-links";
 import { colors } from "./shadcn/theme";
 import { Button, IconButton } from "./shadcn/ui/button";
 import { Input } from "./shadcn/ui/input";
-import { ArrowLeft, Check, ChevronDown, ChevronRight, Copy, File, Folder, FolderOpen, Icon, X } from "./shadcn/ui/lib/icons";
+import { ArrowLeft, Check, ChevronDown, ChevronRight, Copy, File, Folder, FolderOpen, Globe, Icon, X } from "./shadcn/ui/lib/icons";
+import { Segmented, SegmentedItem, SegmentedList } from "./shadcn/ui/segmented";
 import { Tabs, TabsList, TabsTrigger, TabTitle } from "./shadcn/ui/tabs";
+import { TextView } from "./shadcn/ui/text-view";
 import { desktopColors } from "./theme";
 
-export type WorkspaceTab = "files" | "changes";
+export type WorkspaceTab = "files" | "changes" | "web";
 
 type WorkspaceListing = Awaited<ReturnType<Conversation["workspaceFiles"]>>;
 type WorkspaceEntry = WorkspaceListing["entries"][number];
@@ -58,6 +65,7 @@ function SidebarEmpty(props: { label: string }) {
 
 function FilePreview(props: {
   path: string;
+  line?: number;
   compact: boolean;
   revision: number;
   load: Conversation["workspaceFilePreview"];
@@ -66,12 +74,23 @@ function FilePreview(props: {
   const contents = signal<FileContents | undefined>(undefined);
   const error = signal("");
   const copied = signal<"yes" | "failed" | undefined>(undefined);
+  const previewMarkdown = signal(true);
+  const markdown = () => /\.(md|markdown)$/i.test(props.path) && contents()?.kind === "text";
+  let editor: EditorRef | undefined;
+
+  effect(() => {
+    props.path;
+    const line = props.line;
+    previewMarkdown.set(line === undefined);
+    if (line !== undefined) editor?.goToLine(line - 1);
+  });
 
   effect(() => {
     const path = props.path;
     props.revision;
     let current = true;
     cleanup(() => { current = false; });
+    editor = undefined;
     batch(() => { contents.set(undefined); error.set(""); copied.set(undefined); });
     void props.load(path).then((value) => {
       if (current) contents.set(value);
@@ -88,6 +107,19 @@ function FilePreview(props: {
     } catch {
       if (props.path === path) copied.set("failed");
     }
+  }
+
+  async function previewMenu(x: number, y: number) {
+    const preview = editor;
+    if (!preview) return;
+    const selected = await preview.selectedText();
+    if (preview !== editor) return;
+    await Menu.popup([
+      { label: "复制", disabled: !selected, onSelect: () => preview.run("copy") },
+      { label: "全选", onSelect: () => preview.run("selectAll") },
+      { label: "复制相对路径", onSelect: () => { void copyPath(); } },
+      !!selected.trim() && { label: "用 Google 搜索", onSelect: () => searchWithGoogle(selected) },
+    ], { x, y });
   }
 
   return (
@@ -107,6 +139,16 @@ function FilePreview(props: {
           <IconButton icon={X} size="sm" accessibilityLabel="关闭文件预览" tooltip="关闭文件预览" onPress={props.onClose} />
         </If>
       </View>
+      <If when={markdown()}>
+        <View class="shrink-0 self-start px-3 pt-2">
+          <Segmented value={previewMarkdown() ? "preview" : "source"}>
+            <SegmentedList accessibilityLabel="Markdown 显示方式" orientation="horizontal">
+              <SegmentedItem testID="markdown-rendered" value="preview" onPress={() => previewMarkdown.set(true)}>预览</SegmentedItem>
+              <SegmentedItem testID="markdown-source" value="source" onPress={() => previewMarkdown.set(false)}>源码</SegmentedItem>
+            </SegmentedList>
+          </Segmented>
+        </View>
+      </If>
       <If when={error()}>
         <Text role="alert" class="px-4 py-3 text-sm text-destructive">{error()}</Text>
       </If>
@@ -116,7 +158,11 @@ function FilePreview(props: {
       <If when={contents()} else={<If when={!error()}><SidebarEmpty label="正在读取文件…" /></If>}>
         {(result) => (
           <If when={result().kind === "text"} else={<SidebarEmpty label={result().kind === "binary" ? "此文件不是可预览的 UTF-8 文本。" : "此文件太大，无法在此预览。"} />}>
-            <Editor
+            <If when={markdown() && previewMarkdown()} else={<Editor
+              ref={(node) => {
+                editor = node;
+                if (props.line !== undefined) node.goToLine(props.line - 1);
+              }}
               testID="workspace-preview-editor"
               class="min-h-0 min-w-0 flex-1"
               accessibilityLabel={`${props.path}，只读文件预览`}
@@ -125,11 +171,18 @@ function FilePreview(props: {
               placeholder="空文件"
               readOnly lineNumbers softWrap
               folding={false}
-              activeLine={false}
+              activeLine={props.line !== undefined}
               scrollBeyondLastLine={false}
               fontSize={12}
               lineHeight={19}
-            />
+              onContextMenu={({ x, y }) => { void previewMenu(x, y); }}
+            />}>
+              <Scroll testID="workspace-markdown-preview" class="min-h-0 min-w-0 flex-1" contentClass="px-4 py-3">
+                <SelectableContent copyLabel="复制 Markdown" copyText={result().text ?? ""}>
+                  <TextView markdown={result().text ?? ""} selectable renderImage={({ alt }) => <Text class="text-muted-foreground">{alt || "图片"}</Text>} />
+                </SelectableContent>
+              </Scroll>
+            </If>
           </If>
         )}
       </If>
@@ -139,6 +192,9 @@ function FilePreview(props: {
 
 function WorkspaceFiles(props: {
   projectPath: string;
+  showChanges: boolean;
+  file?: WorkspaceFileTarget;
+  onFileChange: (file: WorkspaceFileTarget | undefined) => void;
   active: boolean;
   split: boolean;
   running: boolean;
@@ -151,7 +207,7 @@ function WorkspaceFiles(props: {
   const expanded = signal(new Set<string>());
   const query = signal("");
   const changedOnly = signal(false);
-  const selected = signal<string | undefined>(undefined);
+  const selected = () => props.file?.path;
   const revision = signal(0);
   const gitStatus = signal<GitStatus | null | undefined>(undefined);
   const changes = computed(() => fileChanges(gitStatus()));
@@ -188,7 +244,7 @@ function WorkspaceFiles(props: {
       rootRequested = false;
       requests.clear();
       batch(() => {
-        directories.set(new Map()); expanded.set(new Set()); selected.set(undefined);
+        directories.set(new Map()); expanded.set(new Set());
         gitStatus.set(undefined); changedOnly.set(false); query.set("");
       });
     }
@@ -203,7 +259,7 @@ function WorkspaceFiles(props: {
     const active = props.active;
     const running = props.running;
     revision();
-    if (!path || !active || running) return;
+    if (!props.showChanges || !path || !active || running) return;
     let current = true;
     cleanup(() => { current = false; });
     void props.loadGit().then((value) => {
@@ -231,7 +287,7 @@ function WorkspaceFiles(props: {
     if (entry.kind === "file") {
       const gitChange = changes().files.get(entry.path);
       if (changedOnly() && gitChange?.code === "D") props.onOpenChange(gitChange.selection);
-      else selected.set(entry.path);
+      else props.onFileChange({ path: entry.path });
       return;
     }
 
@@ -305,7 +361,7 @@ function WorkspaceFiles(props: {
         <View class="min-w-0 shrink-0 gap-1.5 border-b p-2" style={{ borderColor: desktopColors.rule, backgroundColor: desktopColors.sidebar }}>
           <View class="min-w-0 flex-row items-center gap-1">
             <Icon icon={FolderOpen} size={15} tint={desktopColors.quiet} />
-            <Text role="header" class="min-w-0 flex-1 truncate text-xs font-semibold text-foreground" tooltip={props.projectPath}>项目文件</Text>
+            <Text role="header" class="min-w-0 flex-1 truncate text-xs font-semibold text-foreground" tooltip={props.showChanges ? props.projectPath : undefined}>{props.showChanges ? "项目文件" : "聊天文件"}</Text>
             <If when={gitStatus()}>
               <IconButton testID="workspace-changes-only" size="sm" icon={GitBranch} accessibilityLabel={changedOnly() ? "显示全部文件" : "仅显示有变更的文件"} tooltip={changedOnly() ? "显示全部文件" : "仅显示有变更的文件"} accessibilityState={{ selected: changedOnly() }} selected={changedOnly()} onPress={() => changedOnly.update((value) => !value)} />
             </If>
@@ -345,6 +401,13 @@ function WorkspaceFiles(props: {
                         selected={selected() === item().path}
                         style={{ height: 29, justifyContent: "flex-start", paddingLeft: indentation(), paddingRight: 7, borderWidth: 0, backgroundImage: "none", backgroundColor: selected() === item().path ? desktopColors.selected : "transparent" }}
                         onPress={() => reveal(item())}
+                        onContextMenu={({ pagePosition }) => {
+                          const entry = item();
+                          void Menu.popup([
+                            { label: directory() ? open() ? "收起文件夹" : "展开文件夹" : "打开预览", onSelect: () => reveal(entry) },
+                            { label: "复制相对路径", onSelect: () => { void Clipboard.writeText(entry.path); } },
+                          ], pagePosition);
+                        }}
                       >
                         <If when={directory()} else={<View style={{ width: 12 }} />}>
                           <Icon icon={open() ? ChevronDown : ChevronRight} size={12} tint={desktopColors.quiet} />
@@ -382,7 +445,10 @@ function WorkspaceFiles(props: {
         </If>
       </View>
       <If when={selected()} else={<If when={props.split}><View class="min-w-0 flex-1"><SidebarEmpty label="选择文件以预览内容。" /></View></If>}>
-        {(path) => <FilePreview path={path()} compact={!props.split} revision={revision()} load={props.loadPreview} onClose={() => selected.set(undefined)} />}
+        {(path) => (
+          <FilePreview path={path()} line={props.file?.line} compact={!props.split} revision={revision()}
+            load={props.loadPreview} onClose={() => props.onFileChange(undefined)} />
+        )}
       </If>
     </View>
   );
@@ -390,26 +456,33 @@ function WorkspaceFiles(props: {
 
 export function WorkspacePane(props: {
   projectPath: string;
+  showFiles: boolean;
+  showChanges: boolean;
   frameWidth: number;
   width: number;
   overlay: boolean;
   running: boolean;
-  tab?: WorkspaceTab;
-  onTabChange?: (tab: WorkspaceTab) => void;
+  tab: WorkspaceTab;
+  onTabChange: (tab: WorkspaceTab) => void;
+  file?: WorkspaceFileTarget;
+  onFileChange: (file: WorkspaceFileTarget | undefined) => void;
+  webUrl?: string;
+  onOpenUrl: (url: string) => void;
   loadFiles: Conversation["workspaceFiles"];
   loadPreview: Conversation["workspaceFilePreview"];
   loadGit: Conversation["gitStatus"];
   loadDiff: Conversation["gitDiff"];
   onClose: () => void;
 }) {
-  const localTab = signal<WorkspaceTab>("files");
-  const activeTab = () => props.tab ?? localTab();
+  const activeTab = () => props.tab;
+  const webVisited = signal(false);
   const review = signal<GitSelection | undefined>(undefined);
   const revision = signal(0);
   const hasSplit = computed(() => props.width >= 460 && (!props.overlay || props.frameWidth >= 840));
   let wasRunning = false;
 
   effect(() => { props.projectPath; review.set(undefined); });
+  effect(() => { if (activeTab() === "web") webVisited.set(true); });
   effect(() => {
     const running = props.running;
     if (wasRunning && !running) revision.update((value) => value + 1);
@@ -417,9 +490,7 @@ export function WorkspacePane(props: {
   });
 
   function selectTab(value: string) {
-    if (value !== "files" && value !== "changes") return;
-    localTab.set(value);
-    props.onTabChange?.(value);
+    if (value === "files" || value === "changes" || value === "web") props.onTabChange(value);
   }
 
   function showChange(selection: GitSelection) {
@@ -431,7 +502,7 @@ export function WorkspacePane(props: {
     <View
       testID="workspace-pane"
       accessibilityLabel="工作区右侧栏"
-      class="absolute inset-y-0 right-0 min-h-0 min-w-0"
+      class={`absolute bottom-0 right-0 min-h-0 min-w-0 ${props.overlay ? "top-14" : "top-0"}`}
       style={{
         width: props.width, backgroundColor: desktopColors.paper,
         ...(props.overlay ? {
@@ -439,21 +510,31 @@ export function WorkspacePane(props: {
         } : {}),
       }}
     >
-      <View class="h-12 shrink-0 flex-row items-center justify-between gap-2 border-b px-2" style={{ borderColor: desktopColors.rule }}>
-        <Tabs value={activeTab()} onValueChange={selectTab}>
-          <TabsList>
-            <TabsTrigger testID="workspace-tab-files" value="files" accessibilityLabel="文件">
-              <TabTitle icon={Folder} name="文件" selected={activeTab() === "files"} />
-            </TabsTrigger>
-            <TabsTrigger testID="workspace-tab-changes" value="changes" accessibilityLabel="审阅">
-              <TabTitle icon={GitBranch} name="审阅" selected={activeTab() === "changes"} />
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
+      <View class={`${props.overlay ? "h-12" : "h-14"} shrink-0 flex-row items-center justify-between gap-2 border-b px-2`} style={{ borderColor: desktopColors.rule }}>
+        <If when={props.showFiles} else={<Text role="header" class="px-1 text-sm font-medium text-foreground">网页</Text>}>
+          <Tabs value={activeTab()} onValueChange={selectTab}>
+            <TabsList>
+              <TabsTrigger testID="workspace-tab-files" value="files" accessibilityLabel="文件">
+                <TabTitle icon={Folder} name="文件" selected={activeTab() === "files"} />
+              </TabsTrigger>
+              <If when={props.showChanges}>
+                <TabsTrigger testID="workspace-tab-changes" value="changes" accessibilityLabel="审阅">
+                  <TabTitle icon={GitBranch} name="审阅" selected={activeTab() === "changes"} />
+                </TabsTrigger>
+              </If>
+              <TabsTrigger testID="workspace-tab-web" value="web" accessibilityLabel="网页">
+                <TabTitle icon={Globe} name="网页" selected={activeTab() === "web"} />
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
+        </If>
         <IconButton testID="close-workspace-pane" icon={X} size="sm" accessibilityLabel="收起右侧栏" tooltip="收起右侧栏" onPress={props.onClose} />
       </View>
-      <WorkspaceFiles projectPath={props.projectPath} active={activeTab() === "files"} split={hasSplit()} running={props.running}
-        loadFiles={props.loadFiles} loadPreview={props.loadPreview} loadGit={props.loadGit} onOpenChange={showChange} />
+      <If when={props.showFiles}>
+        <WorkspaceFiles projectPath={props.projectPath} showChanges={props.showChanges} active={activeTab() === "files"} split={hasSplit()} running={props.running}
+          file={props.file} onFileChange={props.onFileChange}
+          loadFiles={props.loadFiles} loadPreview={props.loadPreview} loadGit={props.loadGit} onOpenChange={showChange} />
+      </If>
       <View class="min-h-0 min-w-0 flex-1 flex-row" accessibilityElementsHidden={activeTab() !== "changes"} style={{ display: activeTab() === "changes" ? "flex" : "none" }}>
         <View
           class="min-h-0 min-w-0 flex-col"
@@ -470,6 +551,11 @@ export function WorkspacePane(props: {
           {(selection) => <GitDiffView selection={selection()} revision={revision()} compact={!hasSplit()} load={props.loadDiff} onClose={() => review.set(undefined)} />}
         </If>
       </View>
+      <If when={webVisited()}>
+        <View class="min-h-0 min-w-0 flex-1" accessibilityElementsHidden={activeTab() !== "web"} style={{ display: activeTab() === "web" ? "flex" : "none" }}>
+          <WebPreview url={props.webUrl} onOpenUrl={props.onOpenUrl} />
+        </View>
+      </If>
     </View>
   );
 }

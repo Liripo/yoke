@@ -152,6 +152,13 @@ export const FolderOpen: IconNode = [
   ],
 ];
 
+/** The `Globe` icon. */
+export const Globe: IconNode = [
+  ["circle", { cx: "12", cy: "12", r: "10" }],
+  ["ellipse", { cx: "12", cy: "12", rx: "4", ry: "10" }],
+  ["path", { d: "M2 12h20" }],
+];
+
 /** The `Heart` icon. */
 export const Heart: IconNode = [
   [
@@ -199,6 +206,12 @@ export const Minus: IconNode = [["path", { d: "M5 12h14" }]];
 export const PanelLeft: IconNode = [
   ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
   ["path", { d: "M9 3v18" }],
+];
+
+/** The `PanelRight` icon. */
+export const PanelRight: IconNode = [
+  ["rect", { width: "18", height: "18", x: "3", y: "3", rx: "2" }],
+  ["path", { d: "M15 3v18" }],
 ];
 
 /** The `Pipette` icon. */
@@ -273,6 +286,10 @@ export const TriangleAlert: IconNode = [
 export const Settings: IconNode = [
   ["path", { d: "M9.67 4.19 10 2h4l.33 2.19a2 2 0 0 0 2.53 1.46L18.92 5l2 3.46-1.73 1.36a2 2 0 0 0 0 2.92l1.73 1.36-2 3.46-2.06-.65a2 2 0 0 0-2.53 1.46L14 20.56h-4l-.33-2.19a2 2 0 0 0-2.53-1.46l-2.06.65-2-3.46 1.73-1.36a2 2 0 0 0 0-2.92L3.08 8.46l2-3.46 2.06.65a2 2 0 0 0 2.53-1.46Z" }],
   ["circle", { cx: "12", cy: "11.28", r: "3" }],
+];
+
+export const RotateCcw: IconNode = [
+  ["path", { d: "M3 12a9 9 0 1 1 2.6 6.4M3 4v6h6" }],
 ];
 
 /** The `Undo2` icon. */

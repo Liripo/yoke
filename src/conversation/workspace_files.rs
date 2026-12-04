@@ -73,6 +73,21 @@ pub(super) fn open_root(path: &Path) -> io::Result<Dir> {
     Ok(directory)
 }
 
+pub(super) fn open_independent_root(path: &Path) -> io::Result<Dir> {
+    let home = std::env::home_dir()
+        .ok_or_else(|| denied("找不到用户主目录。"))?
+        .canonicalize()?;
+    let chats = home.join(".yoke/chat-workspaces");
+    let id = path
+        .file_name()
+        .filter(|_| path.parent() == Some(chats.as_path()))
+        .ok_or_else(|| denied("独立聊天目录已变化。"))?;
+    let home = open_root(&home)?;
+    let yoke = open_directory(&home, ".yoke")?;
+    let chats = open_directory(&yoke, "chat-workspaces")?;
+    open_directory(&chats, id)
+}
+
 pub(super) fn list(root: &Dir, path: &str) -> io::Result<WorkspaceFileList> {
     let directory = if path.is_empty() {
         root.try_clone()?

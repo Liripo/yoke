@@ -27,10 +27,16 @@ fn bundle_gui(output: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
     println!("cargo:rerun-if-changed=nsh.json");
     let native = SetDescription {
         specifier: "yoke/native".into(),
-        exports: vec![ExportDescription {
-            name: "Conversation".into(),
-            kind: ExportKind::Class,
-        }],
+        exports: vec![
+            ExportDescription {
+                name: "Conversation".into(),
+                kind: ExportKind::Class,
+            },
+            ExportDescription {
+                name: "setAppIcon".into(),
+                kind: ExportKind::Function,
+            },
+        ],
         declarations: String::new(),
         reexported_values: Vec::new(),
         reexported_types: Vec::new(),

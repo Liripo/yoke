@@ -12,13 +12,11 @@ use std::{
 };
 
 use clap::ValueEnum;
-use rig_core::{
-    Model, completion::ToolDefinition, providers::openai::responses_api::wire::Responses,
-};
+use rig_core::completion::ToolDefinition;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::conversation::approvals::ApprovalRelay;
+use crate::{agent::AgentModel, conversation::approvals::ApprovalRelay};
 use file_tools::FileTool;
 use files::WorkspaceFiles;
 use review::{ReviewAction, ReviewDecision};
@@ -104,7 +102,7 @@ pub(crate) enum CommandApproval {
 pub(crate) struct ToolApproval<'a> {
     pub agent_id: &'a str,
     pub relay: &'a ApprovalRelay,
-    pub reviewer: Option<(&'a Model<Responses>, &'a str)>,
+    pub reviewer: Option<(&'a AgentModel, &'a str)>,
 }
 
 impl ToolApproval<'_> {

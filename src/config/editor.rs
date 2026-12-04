@@ -12,8 +12,8 @@ use nsh_core::prelude::JsObject;
 use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table, TableLike, Value};
 
 use super::{
-    FileConfig, api_key_env_reference, command_rules_path, config_parse_error, config_path,
-    parse_command_rules, parse_file_config, parse_provider_base_url, read_config,
+    FileConfig, ProviderApi, api_key_env_reference, command_rules_path, config_parse_error,
+    config_path, parse_command_rules, parse_file_config, parse_provider_base_url, read_config,
     read_config_source, read_env,
 };
 
@@ -35,6 +35,7 @@ pub struct ProviderSettings {
 pub struct ProviderEntry {
     pub name: String,
     pub base_url: String,
+    pub api: String,
     #[prop(skip_none)]
     pub model: Option<String>,
     pub models: Vec<String>,
@@ -59,6 +60,7 @@ impl ProviderSettings {
                     ProviderEntry {
                         name,
                         base_url,
+                        api: provider.api.as_str().into(),
                         model: clean_optional(provider.model.as_deref()).map(str::to_owned),
                         models: clean_models(&provider.models),
                         has_credentials: clean_optional(provider.api_key.as_deref()).is_some()
@@ -89,21 +91,51 @@ pub(crate) fn save_provider(
     api_key: Option<&str>,
     create: bool,
     make_default: bool,
+    api: Option<ProviderApi>,
 ) -> Result<ProviderSettings> {
     let path = config_path().context("cannot locate ~/.yoke/config.toml")?;
     update_config(&path, read_env("OPENAI_MODEL")?, |doc| {
         edit_provider(doc, name, base_url, model, models, api_key, create)?;
+        let name = if create { name.trim() } else { name };
+        if let Some(api) = api {
+            set_string(provider_table(doc, name)?, "api", api.as_str());
+        }
         if make_default {
-            edit_default_model(doc, if create { name.trim() } else { name }, model)?;
+            edit_default_model(doc, name, model)?;
         }
         Ok(())
     })
 }
 
-pub(crate) fn save_default_model(provider: &str, model: &str) -> Result<ProviderSettings> {
+pub(crate) fn remove_provider(name: &str) -> Result<ProviderSettings> {
     let path = config_path().context("cannot locate ~/.yoke/config.toml")?;
     update_config(&path, read_env("OPENAI_MODEL")?, |doc| {
-        edit_default_model(doc, provider, model)
+        remove_provider_entry(doc, name);
+        Ok(())
+    })
+}
+
+fn remove_provider_entry(doc: &mut DocumentMut, name: &str) {
+    if let Some(providers) = doc.get_mut("providers").and_then(Item::as_table_like_mut) {
+        providers.remove(name);
+    }
+    if doc.get("provider").and_then(Item::as_str) == Some(name) {
+        doc.remove("provider");
+    }
+}
+
+pub(crate) fn save_default_model(provider: &str, model: &str) -> Result<ProviderSettings> {
+    let path = config_path().context("cannot locate ~/.yoke/config.toml")?;
+    let environment_model = read_env("OPENAI_MODEL")?;
+    let use_environment = provider.is_empty()
+        && clean_optional(environment_model.as_deref()).is_some_and(|value| value == model.trim());
+    update_config(&path, environment_model, |doc| {
+        if use_environment {
+            doc.remove("provider");
+            Ok(())
+        } else {
+            edit_default_model(doc, provider, model)
+        }
     })
 }
 

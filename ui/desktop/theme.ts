@@ -14,6 +14,12 @@ const light = {
   brand: "#335C94",
   selected: "#E8EEF7",
   focus: "#A7B7CD",
+  activity: ["#EAEFF4", "#BFD8EB", "#8AB8D9", "#4E8FBA", "#25618D"],
+  contextSystem: "#9299A5",
+  contextTools: "#8065BB",
+  contextMessages: "#387CBB",
+  effortStart: "#82AFF5",
+  effortEnd: "#3779E2",
 };
 
 const dark = {
@@ -26,6 +32,12 @@ const dark = {
   brand: "#A9C4F0",
   selected: "#29364A",
   focus: "#7187A8",
+  activity: ["#303744", "#2D516C", "#34749A", "#4A98BC", "#81C4DF"],
+  contextSystem: "#9BA3B3",
+  contextTools: "#B196E6",
+  contextMessages: "#72AFE8",
+  effortStart: "#A0C5FF",
+  effortEnd: "#5692EF",
 };
 
 const palette = () => colorScheme() === "dark" ? dark : light;
@@ -40,6 +52,12 @@ export const desktopColors = {
   get brand() { return palette().brand; },
   get selected() { return palette().selected; },
   get focus() { return palette().focus; },
+  get activity() { return palette().activity; },
+  get contextSystem() { return palette().contextSystem; },
+  get contextTools() { return palette().contextTools; },
+  get contextMessages() { return palette().contextMessages; },
+  get effortStart() { return palette().effortStart; },
+  get effortEnd() { return palette().effortEnd; },
 };
 
 export const desktopTheme = defineTheme({

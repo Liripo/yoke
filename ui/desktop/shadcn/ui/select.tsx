@@ -2,7 +2,7 @@
 // `SelectTrigger`, `SelectContent`), which wear the shared listbox look.
 // Derived from NSH examples/nsh-gallery-ui (Apache-2.0, © Longbridge); modified. See NOTICE.
 
-import type { JSX, StyleProp, ViewStyle } from "nsh";
+import type { JSX, StyleProp, ViewRef, ViewStyle } from "nsh";
 import { cleanup, context, effect, platform, reduceMotion, signal, split, Text, View } from "nsh";
 import {
   Select as BaseSelect,
@@ -115,6 +115,8 @@ export type SelectContentProps = Omit<
 
 /** The pressed row: a `Picker` whose title is the chosen title or the placeholder. */
 export type SelectTriggerProps = {
+  /** The trigger view, for restoring focus after navigating back to the select. */
+  ref?: (view: ViewRef) => void;
   /** A `SelectValue` (its placeholder); a string is the placeholder itself. */
   children?: string | JSX.Element;
   /** Title for the selected value when the options come from an external list. */
@@ -221,6 +223,7 @@ export function SelectTrigger(props: SelectTriggerProps) {
   ctx.triggerLayout.set(() => splitTriggerStyle(props.style).layout);
   ctx.trigger.set(
     <Picker
+      ref={(view) => props.ref?.(view)}
       title={props.displayTitle ?? titleOf(ctx)}
       placeholder={ctx.value() == null}
       open={ctx.open()}
@@ -378,6 +381,8 @@ export type PickerVariant = "default" | "outline";
 
 /** The props of `Picker`. */
 export interface PickerProps {
+  /** The view that receives focus when used as a select trigger. */
+  ref?: (view: ViewRef) => void;
   title: string;
   /** The list is open: the edge stays lit, and the chevron turns. */
   open: boolean;
@@ -415,6 +420,7 @@ export interface PickerProps {
 export function Picker(props: PickerProps) {
   return (
     <View
+      ref={(view) => props.ref?.(view)}
       // Off is the trigger's own state (`disabledStyle`, no presses and no hover); `nsh/base`'s
       // Select and DatePicker set the same `disabled` on the trigger they are given.
       disabled={props.disabled}

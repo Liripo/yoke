@@ -128,9 +128,6 @@ const approvalDecisions = [
 ] as const;
 type ApprovalChoice = (typeof approvalDecisions)[number];
 
-const effortLevels = ["low", "medium", "high"] as const;
-type Effort = (typeof effortLevels)[number];
-const defaultEffort: Effort = "medium";
 const skillActions = [
   { label: "列出技能", detail: "输入 $ 可直接打开" },
   { label: "启用或禁用技能", detail: "" },
@@ -143,10 +140,12 @@ const tokenUsageFields = [
   ["reasoningTokens", "思考输出"],
 ] as const;
 
-function compactTokens(tokens: number) {
-  if (tokens < 1000) return String(tokens);
-  const [scale, suffix] = tokens >= 1_000_000 ? [1_000_000, "M"] as const : [1000, "k"] as const;
-  return `${(Math.floor(tokens / (scale / 10)) / 10).toFixed(1).replace(/\.0$/, "")}${suffix}`;
+function compactTokens(count: number) {
+  if (count < 1_000) return String(count);
+  const [unit, suffix]: [number, string] = count >= 1_000_000_000 ? [1_000_000_000, "B"]
+    : count >= 1_000_000 ? [1_000_000, "M"] : [1_000, "K"];
+  const precision = count < unit * 10 ? 100 : 10;
+  return `${Math.floor(count / (unit / precision)) / precision}${suffix}`;
 }
 
 const commands = [
@@ -702,14 +701,14 @@ function Chat() {
   const historyIndex = signal<number | undefined>(undefined);
   const history = signal<Entry[]>([]);
   const sessionUsage = computed(() => {
-    const totals: TurnUsage = {};
+    const totals: Pick<TurnUsage, (typeof tokenUsageFields)[number][0]> = {};
     let partial = false;
     let context: TurnResult["context"];
     for (const entry of history()) {
       if (entry.kind !== "message" || entry.reply == null) continue;
       const { usage } = entry;
       context = entry.context;
-      if (usage?.inputTokens == null || usage.outputTokens == null) partial = true;
+      if (usage?.inputTokens == null || usage.outputTokens == null || usage.partial) partial = true;
       for (const [key] of tokenUsageFields) {
         const count = usage?.[key];
         if (count != null) totals[key] = (totals[key] ?? 0) + count;
@@ -726,9 +725,19 @@ function Chat() {
   };
   const model = signal<ModelOption | undefined>(undefined);
   const configuredModel = signal(Conversation.configuredModel());
-  const effort = signal<Effort>(defaultEffort);
+  const selectedEffort = signal("default");
   const reportedEffort = signal<string | undefined>(undefined);
   const modelId = () => model()?.model || configuredModel();
+  const modelListingRevision = signal(0);
+  const reasoningInfo = computed(() => {
+    modelListingRevision();
+    return Conversation.modelReasoning(modelId() ?? "", model()?.provider);
+  });
+  const effortLevels = () => reasoningInfo().levels;
+  const effort = () => effortLevels().includes(selectedEffort()) ? selectedEffort() : "default";
+  const effortCaption = () => effort() === "default"
+    ? reasoningInfo().defaultLevel ?? (effortLevels().length ? "Default" : undefined)
+    : effort();
   const currentModel = () => {
     const selected = model();
     return selected ? modelLabel(selected) : configuredModel() || "模型未就绪";
@@ -932,7 +941,7 @@ function Chat() {
       }));
     }
     if (match[1] === "/effort") {
-      return effortLevels.filter((level) => level.startsWith(prefix)).map((level) => ({
+      return effortLevels().filter((level) => level.startsWith(prefix)).map((level) => ({
         value: `/effort ${level}`,
         description: "",
       }));
@@ -1189,17 +1198,17 @@ function Chat() {
     }
   }
 
-  function setEffort(level: Effort) {
-    effort.set(level);
+  function setEffort(level: string) {
+    selectedEffort.set(level);
     reportedEffort.set(undefined);
   }
 
   function chooseEffort() {
-    const level = effortLevels[active()];
+    const level = effortLevels()[active()];
     if (level) {
       batch(() => {
         setEffort(level);
-        addEntry({ kind: "command", prompt: "/effort", reply: `思考深度：${level}` });
+        addEntry({ kind: "command", prompt: "/effort", reply: `Reasoning effort: ${level}` });
         closePicker();
       });
     }
@@ -1209,7 +1218,7 @@ function Chat() {
     const previous = model();
     batch(() => {
       model.set(option);
-      if (previous?.model !== option?.model || previous?.provider !== option?.provider) setEffort(defaultEffort);
+      if (previous?.model !== option?.model || previous?.provider !== option?.provider) setEffort("default");
     });
   }
 
@@ -1221,6 +1230,7 @@ function Chat() {
       const message = error instanceof Error ? error.message : String(error);
       result = { models: [], warning: `无法获取模型目录。${message}` };
     }
+    modelListingRevision.set(modelListingRevision() + 1);
     const current = modelPicker();
     if (current?.catalog !== catalog) return;
     const warning = [provider, result.warning].filter(Boolean).join(" · ");
@@ -1309,7 +1319,7 @@ function Chat() {
       }, { when: "always", overFocused: true });
     } else if (current?.kind === "permissions" || current?.kind === "effort" || current?.kind === "skills") {
       const count = current.kind === "permissions" ? modes.length
-        : current.kind === "effort" ? effortLevels.length
+        : current.kind === "effort" ? effortLevels().length
         : skillActions.length;
       keymap.bind({
         enter: () => {
@@ -1391,7 +1401,7 @@ function Chat() {
         detailRevision.update((revision) => revision + 1);
         model.set(undefined);
         configuredModel.set(Conversation.configuredModel());
-        setEffort(defaultEffort);
+        setEffort("default");
         permission.set(activePermission(readTerminalPermissions().mode));
         closePicker();
       });
@@ -1409,23 +1419,23 @@ function Chat() {
 
   function statusSummary() {
     const actualEffort = reportedEffort();
-    const selectedEffort = effort();
+    const selectedEffort = effortCaption();
     const { totals, tokens, partial, context } = sessionUsage();
     const lines = [
       `模型：${currentModel()}`,
       `权限：${permission().label}${nextPermission() ? " · 下一轮生效" : ""}`,
-      `思考深度：${actualEffort ?? selectedEffort}`,
     ];
     if (nextPermission()) lines.push(`当前轮权限：${runningTurn()?.permission.label}`);
-    if (actualEffort && actualEffort !== selectedEffort) lines.push(`思考设置：${selectedEffort}`);
-    lines.push(`会话用量：${tokens === undefined ? "暂无数据" : `${partial ? "≥" : ""}${tokens.toLocaleString()} token`}`);
+    if (actualEffort ?? selectedEffort) lines.push(`Reasoning effort: ${actualEffort ?? selectedEffort}`);
+    if (actualEffort && selectedEffort && actualEffort !== selectedEffort) lines.push(`Selected effort: ${selectedEffort}`);
+    lines.push(`会话用量：${tokens === undefined ? "暂无数据" : `${partial ? "≥" : ""}${compactTokens(tokens)} token`}`);
     for (const [key, name] of tokenUsageFields) {
       const count = totals[key];
-      if (count != null) lines.push(`${name} ${count.toLocaleString()} token`);
+      if (count != null) lines.push(`${name} ${compactTokens(count)} token`);
     }
     if (context) {
-      const capacity = context.windowTokens == null ? "" : ` / ${context.windowTokens.toLocaleString()}`;
-      lines.push(`最近一轮上下文：${context.usedTokens.toLocaleString()}${capacity} token`);
+      const capacity = context.windowTokens == null ? "" : ` / ${compactTokens(context.windowTokens)}`;
+      lines.push(`最近一轮上下文：${context.estimated ? "≈" : ""}${compactTokens(context.usedTokens)}${capacity} token`);
     }
     return lines.join("\n");
   }
@@ -1445,14 +1455,15 @@ function Chat() {
       case "/effort":
       case "/reasoning": {
         if (!args.length) {
-          active.set(effortLevels.indexOf(effort()));
+          if (!effortLevels().length) return effortCaption() ? `Reasoning effort: ${effortCaption()}` : "当前模型没有可选的思考档位。";
+          active.set(Math.max(0, effortLevels().indexOf(effortCaption() ?? "")));
           picker.set({ kind: "effort" });
           return;
         }
-        const level = effortLevels.find((level) => level === args[0]);
-        if (args.length !== 1 || !level) return "用法：/effort [low|medium|high]";
+        const level = args[0] === "default" ? "default" : effortLevels().find((level) => level === args[0]);
+        if (args.length !== 1 || !level) return `用法：/effort [${["default", ...effortLevels()].join("|")}]`;
         setEffort(level);
-        return `思考深度：${level}`;
+        return effortCaption() ? `Reasoning effort: ${effortCaption()}` : "当前模型没有可选的思考档位。";
       }
       case "/new":
         if (args.length) return "用法：/new";
@@ -1597,7 +1608,7 @@ function Chat() {
             approvals.update((requests) => [...requests, request]);
           });
         }
-      }, skill?.[1], prompt, selected?.provider ?? undefined, turnEffort, undefined, undefined, undefined, (item) => {
+      }, skill?.[1], prompt, selected?.provider ?? undefined, turnEffort === "default" ? undefined : turnEffort, undefined, undefined, undefined, (item) => {
         if (status().kind === "sending") {
           batch(() => {
             streamingTrace.update((previous) => {
@@ -1618,7 +1629,7 @@ function Chat() {
             replaceDraft(prompt);
             historyIndex.set(submittedIndex);
           }
-        } else {
+        } else if (selected === model() && turnEffort === effort()) {
           reportedEffort.set(actualEffort ?? undefined);
         }
         const message = [warning, historyWarning].filter(Boolean).join(" · ");
@@ -1757,12 +1768,12 @@ function Chat() {
         </If>
         <If when={picker()?.kind === "effort"}>
           <View class="shrink-0 bg-card border-l border-primary px-3 py-2">
-            <Text class="font-bold text-card-foreground">选择思考深度</Text>
-            <Each of={effortLevels}>
+            <Text class="font-bold text-card-foreground">Reasoning effort</Text>
+            <Each of={effortLevels()}>
               {(level, index) => (
                 <View class={index() === active() ? "bg-muted" : ""}>
                   <Text class={index() === active() ? "font-bold text-primary" : "text-card-foreground"}>
-                    {`${index() === active() ? "›" : " "} ${level()}${level() === effort() ? "  当前" : ""}`}
+                    {`${index() === active() ? "›" : " "} ${level()}${level() === effortCaption() ? "  当前" : ""}`}
                   </Text>
                 </View>
               )}
@@ -1850,8 +1861,8 @@ function Chat() {
         <View selectable ref={(view) => { footer = view; }} class="shrink-0 flex-row gap-x-2 px-2" onSelectionChange={({ text }) => trackSelection("footer", text)}>
           <View class="min-w-0 flex-1 flex-row">
             <Text class="min-w-0 shrink truncate text-primary">{modelId() || "模型未就绪"}</Text>
-            <If when={modelId()}>
-              <Text class="shrink-0 text-muted-foreground">{` · ${effort()}`}</Text>
+            <If when={modelId() && effortCaption()}>
+              {(caption) => <Text class="shrink-0 text-muted-foreground">{` · ${caption()}`}</Text>}
             </If>
           </View>
           <Text class="shrink-0 text-foreground">

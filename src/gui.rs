@@ -3,21 +3,6 @@ use anyhow::Result;
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 use {nsh_platform_gpui as desktop, nsh_platform_gpui::AppSource, yoke::APP_ID};
 
-#[cfg(target_os = "macos")]
-fn set_app_icon() -> Result<()> {
-    use anyhow::Context;
-    use objc2::{AnyThread, MainThreadMarker};
-    use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
-
-    let main = MainThreadMarker::new().context("open the desktop window on the main thread")?;
-    let data = NSData::with_bytes(include_bytes!("../assets/yoke-brand-mark.png"));
-    let icon = NSImage::initWithData(NSImage::alloc(), &data).context("load the Yoke app icon")?;
-    // SAFETY: AppKit receives a non-null image on the main thread.
-    unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
-    Ok(())
-}
-
 #[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub fn run() -> Result<()> {
     use anyhow::Context;
@@ -51,15 +36,10 @@ pub fn run() -> Result<()> {
             }
         })
         .detach();
-        let result = (|| {
-            #[cfg(target_os = "macos")]
-            set_app_icon()?;
-            open_app_window(AppSource::Bundle(bundle), options, app)
-                .context("open the Yoke desktop window")?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => app.activate(true),
+        match open_app_window(AppSource::Bundle(bundle), options, app)
+            .context("open the Yoke desktop window")
+        {
+            Ok(_) => app.activate(true),
             Err(err) => {
                 *error.borrow_mut() = Some(err);
                 app.quit();

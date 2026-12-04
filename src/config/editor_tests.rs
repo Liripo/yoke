@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn removing_a_provider_clears_only_its_own_default_and_preserves_the_fallback() {
+    let mut doc: DocumentMut = r#"
+provider = "service.one"
+model = "local-fallback"
+
+[providers."service.one"]
+base_url = "https://one.example/v1"
+api_key = "fixture-key"
+
+[providers."service.two"]
+base_url = "https://two.example/v1"
+"#
+    .parse()
+    .unwrap();
+    remove_provider_entry(&mut doc, "service.two");
+    assert_eq!(doc["provider"].as_str(), Some("service.one"));
+    assert!(doc["providers"].get("service.two").is_none());
+    remove_provider_entry(&mut doc, "service.one");
+    remove_provider_entry(&mut doc, "service.one");
+    let config: FileConfig = toml::from_str(&doc.to_string()).unwrap();
+    assert!(config.providers.is_empty());
+    assert!(config.provider.is_none());
+    assert_eq!(config.model.as_deref(), Some("local-fallback"));
+    assert!(!doc.to_string().contains("fixture-key"));
+}
+
+#[test]
 fn editor_updates_a_provider_without_replacing_unrelated_toml() {
     let home = tempfile::tempdir().unwrap();
     let path = home.path().join("config.toml");

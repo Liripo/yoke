@@ -1,4 +1,5 @@
-import { computed, List, platform, View, Text } from "nsh";
+import { Clipboard, computed, List, platform, View, Text } from "nsh";
+import { Menu as DesktopMenu } from "nsh/desktop";
 import type { ViewStyle } from "nsh";
 import type { Conversation } from "yoke/native";
 
@@ -26,6 +27,19 @@ const archiveIcon: IconNode = [
   ["rect", { x: "2", y: "3", width: "20", height: "5", rx: "1" }],
   ["path", { d: "M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8M10 12h4" }],
 ];
+
+const projectActions = [
+  { action: "show-files", testID: "project-show-files", label: "显示文件", icon: Folder },
+  {
+    action: "open-folder",
+    testID: "project-open-folder",
+    label: platform.os === "macos" ? "在 Finder 中显示"
+      : platform.os === "windows" ? "在资源管理器中打开" : "打开项目文件夹",
+    icon: FolderOpen,
+  },
+  { action: "copy-path", testID: "project-copy-path", label: "复制路径", icon: Copy },
+  { action: "archive", testID: "archive-project", label: "归档项目", icon: archiveIcon },
+] as const;
 
 const sidebarButton: ViewStyle = { minWidth: 0, height: 32, justifyContent: "flex-start" };
 
@@ -68,35 +82,19 @@ function ProjectMenu(props: {
         />
       </MenuTrigger>
       <MenuContent placement="right" offset={5} margin={8} popupStyle={{ minWidth: 158 }}>
-        <ProjectMenuItem
-          testID={`project-show-files-${props.path}`}
-          label="显示文件"
-          icon={Folder}
-          onSelect={() => props.onAction("show-files")}
-        />
-        <ProjectMenuItem
-          testID={`project-open-folder-${props.path}`}
-          label={
-            platform.os === "macos" ? "在 Finder 中显示"
-              : platform.os === "windows" ? "在资源管理器中打开"
-                : "打开项目文件夹"
-          }
-          icon={FolderOpen}
-          onSelect={() => props.onAction("open-folder")}
-        />
-        <ProjectMenuItem
-          testID={`project-copy-path-${props.path}`}
-          label="复制路径"
-          icon={Copy}
-          onSelect={() => props.onAction("copy-path")}
-        />
-        <MenuSeparator />
-        <ProjectMenuItem
-          testID={`archive-project-${props.path}`}
-          label="归档项目"
-          icon={archiveIcon}
-          onSelect={() => props.onAction("archive")}
-        />
+        <Each of={projectActions} key={(item) => item.action}>
+          {(item) => (
+            <>
+              <If when={item().action === "archive"}><MenuSeparator /></If>
+              <ProjectMenuItem
+                testID={`${item().testID}-${props.path}`}
+                label={item().label}
+                icon={item().icon}
+                onSelect={() => props.onAction(item().action)}
+              />
+            </>
+          )}
+        </Each>
       </MenuContent>
     </Menu>
   );
@@ -198,6 +196,18 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
               {(entry) => (
                 <View
                   class={`group/project flex-row items-center gap-1 ${entry().path === props.projects[0]?.path ? "" : "pt-1.5"}`}
+                  onContextMenu={({ pagePosition }) => {
+                    if (props.disabled) return;
+                    const { path } = entry();
+                    props.onMenuChange(path, false);
+                    void DesktopMenu.popup([
+                      { label: "新建聊天", onSelect: () => props.onAction(path, "new-chat") },
+                      ...projectActions.flatMap(({ action, label }) => [
+                        ...(action === "archive" ? [{ type: "separator" as const }] : []),
+                        { label, onSelect: () => props.onAction(path, action) },
+                      ]),
+                    ], pagePosition);
+                  }}
                 >
                   <Button
                     testID={`project-${entry().path}`}
@@ -246,7 +256,13 @@ export function ProjectSidebar(props: ProjectSidebarProps) {
             </If>
             <If when={chatRow()}>
               {(row) => (
-                <View>
+                <View onContextMenu={({ pagePosition }) => {
+                  const { session, project } = row();
+                  void DesktopMenu.popup([
+                    { label: "打开聊天", disabled: props.disabled, onSelect: () => props.onOpenChat(project?.path, session.id) },
+                    { label: "复制聊天标题", onSelect: () => { void Clipboard.writeText(session.title); } },
+                  ], pagePosition);
+                }}>
                   <Button
                     testID={row().recent ? `recent-session-${row().session.id}` : `session-${row().session.id}`}
                     accessibilityLabel={row().recent && row().project ? `${row().session.title}，${row().project?.name}` : row().session.title}

@@ -16,6 +16,9 @@ pub struct TurnUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[prop(skip_none)]
     pub reasoning_tokens: Option<u64>,
+    /// Whether at least one model call missed a token count.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 impl From<Usage> for TurnUsage {
@@ -25,6 +28,7 @@ impl From<Usage> for TurnUsage {
             output_tokens: usage.output_tokens,
             cached_input_tokens: usage.cached_input_tokens,
             reasoning_tokens: usage.reasoning_tokens,
+            partial: !usage.tokens_complete(),
         }
     }
 }
@@ -40,6 +44,7 @@ impl TurnUsage {
         add_count(&mut self.output_tokens, usage.output_tokens);
         add_count(&mut self.cached_input_tokens, usage.cached_input_tokens);
         add_count(&mut self.reasoning_tokens, usage.reasoning_tokens);
+        self.partial |= usage.partial;
     }
 }
 
@@ -55,7 +60,7 @@ impl UsageDay {
     pub(super) fn record(&mut self, usage: Option<TurnUsage>) {
         self.turns += 1;
         if let Some(usage) = usage {
-            if usage.input_tokens.is_some() && usage.output_tokens.is_some() {
+            if !usage.partial && usage.input_tokens.is_some() && usage.output_tokens.is_some() {
                 self.metered_turns += 1;
             }
             self.usage.add(usage);

@@ -1,31 +1,35 @@
-import { batch, cleanup, Clipboard, computed, effect, host, keymap, LayoutAnimation, List, mount, platform, reduceMotion, Scroll, setColorScheme, signal, Storage, Text, View } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, host, keymap, LayoutAnimation, List, mount, openUrl, platform, reduceMotion, Scroll, setColorScheme, signal, Storage, Text, View } from "nsh";
 import type { InputRef, ListRef, ViewRef } from "nsh";
 import { Command, ResizablePanel, ResizablePanelGroup } from "nsh/base";
-import { Window } from "nsh/desktop";
-import { Conversation } from "yoke/native";
+import { Application, Window } from "nsh/desktop";
+import { Conversation, setAppIcon } from "yoke/native";
 
+import { ChatHeader } from "./ChatHeader";
 import { ContextButton } from "./ContextButton";
 import { ProjectSidebar } from "./ProjectSidebar";
 import type { ArchivedProject, ProjectAction, Projects } from "./ProjectSidebar";
+import { SelectableContent } from "./SelectableContent";
 import { SettingsPage } from "./SettingsPage";
-import type { SettingsSection } from "./SettingsPage";
-import { ChatTurn, Prompt, TurnActivity } from "./Transcript";
-import type { Message, ToolActivity } from "./Transcript";
+import { SessionFooter, sessionStats, type StatsPopover } from "./SessionFooter";
+import { desktopShortcuts } from "./shortcuts";
+import { ChatTurn, Prompt } from "./Transcript";
+import type { Message, TraceItem } from "./Transcript";
+import { TurnActivity } from "./TurnActivity";
+import { TurnNavigator, turnPreview, type TurnMarker } from "./TurnNavigator";
 import { WorkspacePane } from "./WorkspacePane";
 import type { WorkspaceTab } from "./WorkspacePane";
+import { httpUrl, localPreviewUrl, workspaceFileTarget, type WorkspaceFileTarget } from "./workspace-links";
 import { colors, motion, selectTheme } from "./shadcn/theme";
 import { desktopColors, desktopTheme } from "./theme";
 import type { DesktopAppearance } from "./theme";
 import { Button, IconButton, RoundButton } from "./shadcn/ui/button";
 import { Card } from "./shadcn/ui/card";
-import { Dialog, DialogContent, DialogFooter, DialogTitle } from "./shadcn/ui/dialog";
 import { Input } from "./shadcn/ui/input";
-import { ArrowUp, Check, ChevronDown, File, Folder, Icon, PanelLeft, Plus, Search, Settings, SquarePen, TriangleAlert, X } from "./shadcn/ui/lib/icons";
-import type { IconNode } from "./shadcn/ui/lib/icons";
-import { ListboxEmpty, ListboxHeader, listboxProps, listboxSearch } from "./shadcn/ui/lib/listbox";
+import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, File, Folder, Icon, PanelLeft, Plus, RotateCcw, Search, Settings, SquarePen, TriangleAlert, X } from "./shadcn/ui/lib/icons";
+import { ListboxEmpty, listboxProps, listboxSearch } from "./shadcn/ui/lib/listbox";
 import { Popover, PopoverContent, PopoverTrigger } from "./shadcn/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "./shadcn/ui/select";
-import { Slider } from "./shadcn/ui/slider";
+import { ReasoningPicker } from "./ReasoningPicker";
 import { Spinner } from "./shadcn/ui/spinner";
 
 setColorScheme("system");
@@ -37,11 +41,6 @@ const independentChatValue = "independent-chat";
 const minConversationWidth = 320;
 const minWorkspaceWidth = 320;
 const maxWorkspaceWidth = 880;
-const PanelRight: IconNode = [
-  ["rect", { x: "3", y: "4", width: "18", height: "16", rx: "2" }],
-  ["path", { d: "M15 4v16" }],
-];
-
 type Session = Awaited<ReturnType<Conversation["listSessions"]>>[number];
 type RecentSession = Awaited<ReturnType<Conversation["listRecentSessions"]>>[number];
 type Project = ReturnType<Conversation["project"]>;
@@ -58,7 +57,7 @@ type Draft = { text: string; files: readonly Attachment[] };
 
 type Notice = { kind: "stopped" } | { kind: "error"; message: string };
 
-type ComposerPopup = "model" | "context";
+type ComposerPopup = "model" | "context" | StatsPopover;
 
 type Activity =
   | { kind: "idle" }
@@ -74,16 +73,6 @@ const permissions = [
   { value: "read-only", title: "只读", detail: "在只读沙箱内操作。写入和额外访问由你批准。" },
 ] as const;
 
-const defaultReasoning = { value: "default", title: "默认" } as const;
-const reasoningLevels = [
-  { value: "low", title: "低" },
-  { value: "medium", title: "中" },
-  { value: "high", title: "高" },
-] as const;
-
-type ReasoningOption = typeof defaultReasoning | (typeof reasoningLevels)[number];
-
-const customModelValue = "custom";
 const modelListLook = listboxProps();
 const modelSearchLook = listboxSearch();
 const emptyDraft: Draft = { text: "", files: [] };
@@ -101,58 +90,6 @@ const composerPickerStyle = {
   paddingEnd: 7,
   gap: 5,
 };
-
-function ReasoningSlider(props: { option: ReasoningOption; onChange: (option: ReasoningOption) => void }) {
-  return (
-    <View>
-      <View class="flex-row items-center justify-between gap-2">
-        <View class="flex-row items-center gap-2">
-          <Text class="text-xs font-semibold text-foreground">思考深度</Text>
-          <Text class="text-xs text-muted-foreground">{props.option.title}</Text>
-        </View>
-        <Button
-          testID="reasoning-reset"
-          variant="ghost"
-          size="sm"
-          disabled={props.option.value === "default"}
-          onPress={() => props.onChange(defaultReasoning)}
-        >
-          恢复默认
-        </Button>
-      </View>
-      <Slider
-        testID="reasoning-depth"
-        accessibilityLabel={`思考深度：${props.option.title}`}
-        value={props.option.value === "default" ? 0 : reasoningLevels.indexOf(props.option)}
-        min={0}
-        max={reasoningLevels.length - 1}
-        step={1}
-        onChangeEnd={({ value }) => {
-          if (typeof value !== "number") return;
-          const level = reasoningLevels[value];
-          if (level) props.onChange(level);
-        }}
-      />
-      <View class="flex-row justify-between">
-        <Each of={reasoningLevels} key={(level) => level.value}>
-          {(level) => (
-            <Button
-              testID={`reasoning-${level().value}`}
-              variant="ghost"
-              size="sm"
-              selected={props.option.value === level().value}
-              accessibilityLabel={`思考深度：${level().title}`}
-              style={{ paddingHorizontal: 6 }}
-              onPress={() => props.onChange(level())}
-            >
-              {level().title}
-            </Button>
-          )}
-        </Each>
-      </View>
-    </View>
-  );
-}
 
 function modelKey(option: ModelOption) {
   return JSON.stringify([option.provider, option.model]);
@@ -185,19 +122,28 @@ function Chat() {
   const preferredWorkspaceWidth = signal<number | undefined>(undefined);
   const inlineWorkspaceWidth = signal(0);
   const workspaceTab = signal<WorkspaceTab>("files");
+  const workspaceFile = signal<WorkspaceFileTarget | undefined>(undefined);
+  const workspaceUrl = signal<string | undefined>(undefined);
   const appearance = signal<DesktopAppearance>("system");
   const projectExpanded = signal(true);
   const settingsOpen = signal(false);
-  const compactSettings = signal(false);
   const projectMenu = signal<string | undefined>(undefined);
-  const deleteTarget = signal<ArchivedProject | undefined>(undefined);
   const projectError = signal("");
   const sessions = signal<Session[]>([]);
   const recentSessions = signal<RecentSession[]>([]);
   const activeId = signal<string | undefined>(undefined);
   const messages = signal<Message[]>([]);
-  const streamingReasoning = signal("");
-  const streamingTools = signal<ToolActivity[]>([]);
+  const stats = computed(() => sessionStats(messages()));
+  const streamingTrace = signal<TraceItem[]>([]);
+  const openProcesses = signal(new Set<number>());
+  const transcriptHeight = signal(0);
+  const transcriptAtEnd = signal(true);
+  const visibleTurn = signal(0);
+  const savedMarkers = computed(() => messages().map((message, index): TurnMarker => ({
+    index,
+    prompt: turnPreview(message.prompt, 80),
+    reply: message.reply?.slice(0, 500) ?? "本轮已中断",
+  })));
   const draft = signal(emptyDraft);
   const composerFocused = signal(false);
   const drafts = new Map<string, Map<string | undefined, Draft>>();
@@ -212,9 +158,16 @@ function Chat() {
   const discoveryFeedback = signal<{ provider: string; explicit: boolean } | undefined>(undefined);
   const modelDraft = signal("");
   const editingModel = signal(false);
+  const providerMenu = signal(false);
+  const browsedProvider = signal("");
+  const modelSearch = signal("");
   const composerPopup = signal<ComposerPopup | undefined>(undefined);
+  const footerPopup = () => {
+    const popup = composerPopup();
+    return popup === "session-stats" || popup === "session-usage" ? popup : undefined;
+  };
   const permission = signal<(typeof permissions)[number]>(permissions[0]);
-  const reasoning = signal<ReasoningOption>(defaultReasoning);
+  const selectedEffort = signal<string | undefined>(undefined);
   let refreshId = 0;
   let recentRefreshId = 0;
   let composer: InputRef | undefined;
@@ -222,39 +175,94 @@ function Chat() {
   let denyButton: ViewRef | undefined;
   let addProjectButton: ViewRef | undefined;
   let sidebarToggle: ViewRef | undefined;
-  let workspaceToggle: ViewRef | undefined;
-  let settingsBackButton: ViewRef | undefined;
-  let initialSettingsSection: SettingsSection = "general";
-  let focusOnSettingsOpen = false;
-  let cancelDeleteButton: ViewRef | undefined;
+  let workspaceButton: ViewRef | undefined;
   let attachmentButton: ViewRef | undefined;
   let appearanceChanged = false;
 
   const title = computed(() =>
     sessions().find(({ id }) => id === activeId())?.title ||
+    recentSessions().find(({ id }) => id === activeId())?.title ||
     messages()[0]?.prompt.trim().split("\n", 1)[0] ||
     "新建聊天"
   );
   const busy = () => activity().kind !== "idle";
-  const locked = () => busy() || deleteTarget() !== undefined;
   const runningTurn = () => {
     const turn = activity();
     return turn.kind === "sending" || turn.kind === "stopping" ? turn : undefined;
   };
+  const turnMarkers = computed(() => {
+    const saved = savedMarkers();
+    const running = runningTurn();
+    return running ? [...saved, { index: saved.length, prompt: turnPreview(running.prompt, 80), reply: "正在执行" }] : saved;
+  });
+  const activeTurn = () => Math.max(0, Math.min(turnMarkers().length - 1,
+    transcriptAtEnd() ? turnMarkers().length - 1 : visibleTurn(),
+  ));
+
+  function jumpToTurn(index: number) {
+    const animated = !reduceMotion();
+    batch(() => {
+      visibleTurn.set(index);
+      transcriptAtEnd.set(index === turnMarkers().length - 1);
+    });
+    if (index < messages().length) transcript?.scrollToIndex({ index, viewPosition: 0, animated });
+    else transcript?.scrollToEnd({ animated });
+  }
+
+  function toggleProcess(index: number) {
+    openProcesses.update((previous) => {
+      const next = new Set(previous);
+      if (next.has(index)) next.delete(index);
+      else next.add(index);
+      return next;
+    });
+  }
+
   const approval = () => runningTurn()?.approvals[0];
   const landing = () => !activeId() && !messages().length && !runningTurn() && activity().kind !== "opening";
   const narrowFrame = () => frameWidth() < 1080;
   const independentChat = () => project() === undefined;
   const draftScope = () => project()?.path ?? independentChatValue;
   const sidebarWidth = () => sidebarCollapsed() ? 56 : 224;
-  const workspaceVisible = () => !!project() && !settingsOpen() && workspaceOpen();
-  const workspaceInline = () => workspaceVisible() && !narrowFrame();
+  const canBrowseFiles = () => !!project() || !!activeId();
+  const activeWorkspaceTab = () => canBrowseFiles() ? workspaceTab() : "web";
+  const workspaceInline = () => workspaceOpen() && !narrowFrame();
   const workspaceMax = () => Math.max(minWorkspaceWidth,
     Math.min(maxWorkspaceWidth, frameWidth() - sidebarWidth() - minConversationWidth));
 
+  function closeWorkspace() {
+    workspaceOpen.set(false);
+    workspaceButton?.focus();
+  }
+
   function toggleWorkspace() {
-    if (!project() || settingsOpen()) return;
-    workspaceOpen.update((open) => !open);
+    if (workspaceOpen()) closeWorkspace();
+    else workspaceOpen.set(true);
+  }
+
+  function openChatLink(href: string) {
+    const web = httpUrl(href);
+    if (web) {
+      const url = localPreviewUrl(web.href);
+      if (url) {
+        batch(() => {
+          workspaceUrl.set(url);
+          workspaceTab.set("web");
+          workspaceOpen.set(true);
+        });
+      } else {
+        void openUrl(web.href);
+      }
+      return;
+    }
+    if (!canBrowseFiles()) return;
+    const file = workspaceFileTarget(href, conversation.project().path);
+    if (!file) return;
+    batch(() => {
+      workspaceFile.set(file);
+      workspaceTab.set("files");
+      workspaceOpen.set(true);
+    });
   }
 
   function applyAppearance(value: DesktopAppearance) {
@@ -282,9 +290,10 @@ function Chat() {
     const turn = runningTurn();
     if (!turn || approval()) return undefined;
     if (turn.kind === "stopping") return "正在停止…";
-    const tools = streamingTools();
-    if (tools.some((tool) => tool.success == null)) return "正在调用工具…";
-    return !tools.length && streamingReasoning() ? "正在思考…" : "正在处理…";
+    if (streamingTrace().some(({ tool }) => tool && (tool.stage === "running" || tool.stage === "reviewing" || tool.stage === "preparing"))) {
+      return "正在调用工具…";
+    }
+    return streamingTrace().some(({ kind }) => kind === "reasoning") ? "正在思考…" : "正在处理…";
   };
   const currentModel = () => model()?.option ?? catalog()?.current;
   const currentModelKey = () => {
@@ -295,7 +304,24 @@ function Chat() {
     const selection = model();
     return selection?.route === "explicit" ? selection.option.provider ?? "" : undefined;
   };
-  const usesGlobalModelCatalog = () => !(modelProviderOverride() ?? catalog()?.configuredProvider);
+  const reasoningInfo = computed(() => {
+    // A refreshed listing can change the capabilities of the selected model.
+    discovered();
+    const selection = model();
+    const configured = catalog();
+    return Conversation.modelReasoning(selection?.option.model ?? configured?.current?.model ?? "", modelProviderOverride());
+  });
+  const effort = () => {
+    const selected = selectedEffort();
+    return selected && reasoningInfo().levels.includes(selected) ? selected : undefined;
+  };
+  const activeDepth = () => effort() ?? reasoningInfo().defaultLevel;
+  const depthCaption = () => activeDepth() ?? (reasoningInfo().levels.length ? "Default" : undefined);
+  const depthIndex = () => reasoningInfo().levels.indexOf(activeDepth() ?? "");
+  function changeDepth(index: number) {
+    const level = reasoningInfo().levels[index];
+    if (level) selectedEffort.set(level === reasoningInfo().defaultLevel ? undefined : level);
+  }
   const modelOptions = computed(() => {
     const options = new Map<string, ModelOption>();
     const configured = catalog()?.current;
@@ -308,36 +334,22 @@ function Chat() {
     if (selected) options.set(modelKey(selected), selected);
     return options;
   });
-  const discoveryActions = computed(() => {
-    return (catalog()?.providers ?? []).map((provider) => {
-      const state = discovered().get(provider);
-      const loading = state?.kind === "loading" && state.explicit;
-      const action = loading ? "正在获取" : state?.models.length ? "刷新模型" : "获取模型";
-      return {
-        value: `discover:${provider}`,
-        provider,
-        title: `${action} · ${provider}`,
-        group: "模型目录",
-        disabled: loading,
-      };
-    });
+  const providerOptions = computed(() => {
+    const routes = new Set(catalog()?.providers ?? []);
+    if (!catalog()?.configuredProvider || Array.from(modelOptions().values()).some((option) => !option.provider)) routes.add("");
+    return Array.from(routes);
   });
-  const modelChoices = computed(() => [
-    ...Array.from(modelOptions(), ([value, option]) => ({ value, title: modelLabel(option) })),
-    { value: customModelValue, title: "输入模型 ID…" },
-  ]);
-  const modelMenuItems = computed(() => {
-    const selected = currentModelKey();
-    return [
-      ...modelChoices().map(({ value, title }) => ({ id: value, label: title, checked: value === selected })),
-      ...discoveryActions().map(({ value, title, group, disabled }) => ({ id: value, label: title, group, disabled })),
-    ];
-  });
+  const modelMenuItems = computed(() => Array.from(modelOptions())
+    .filter(([, option]) => (option.provider ?? "") === browsedProvider())
+    .map(([id, option]) => ({ id, label: option.model, checked: id === currentModelKey() })));
   const modelDiscoveryFeedback = computed(() => {
     const feedback = discoveryFeedback();
-    if (!feedback) return undefined;
+    if (!feedback || feedback.provider !== browsedProvider()) return undefined;
     const state = discovered().get(feedback.provider);
     if (!state) return undefined;
+    if (!feedback.explicit && Array.from(modelOptions().values()).some(
+      (option) => (option.provider ?? "") === feedback.provider
+    )) return undefined;
     const prefix = feedback.provider ? `${feedback.provider} · ` : "";
     if (state.kind === "warning") return { message: `${prefix}${state.message}`, warning: true };
     if (state.kind === "loading") {
@@ -348,7 +360,7 @@ function Chat() {
     }
     if (!feedback.explicit) return undefined;
     const message = state.models.length
-      ? `${prefix}已获取 ${state.models.length} 个模型，打开菜单选择。`
+      ? `${prefix}已获取 ${state.models.length} 个模型。`
       : `${prefix}模型目录为空，可手动输入模型 ID。`;
     return { message, warning: false };
   });
@@ -356,7 +368,7 @@ function Chat() {
     const current = currentModel();
     return current ? modelLabel(current) : "未选择";
   };
-  const canSend = () => !locked() && !editingModel() && !!draft().text.trim();
+  const canSend = () => !busy() && !editingModel() && !!draft().text.trim();
   const noticeText = (current: Notice) =>
     current.kind === "error" ? current.message : "已停止，草稿已恢复。";
 
@@ -384,13 +396,18 @@ function Chat() {
 
   function showSession(id: string | undefined, exchanges: Message[]) {
     activeId.set(id);
+    workspaceFile.set(undefined);
+    workspaceUrl.set(undefined);
     messages.set(exchanges);
+    openProcesses.set(new Set());
+    visibleTurn.set(0);
+    transcriptAtEnd.set(true);
     restoreDraft(id);
     refreshModelCatalog();
     model.set(undefined);
     discoveryFeedback.set(undefined);
     permission.set(permissions[0]);
-    reasoning.set(defaultReasoning);
+    selectedEffort.set(undefined);
     warning.set("");
     notice.set(undefined);
     editingModel.set(false);
@@ -402,12 +419,14 @@ function Chat() {
     conversation = next;
     batch(() => {
       project.set(independent ? undefined : next.project());
+      if (independent && workspaceTab() === "changes") workspaceTab.set("files");
       projectExpanded.set(true);
       discovered.set(new Map());
       sessions.set([]);
       historyError.set("");
       showSession(sessionId, exchanges);
     });
+    if (sessionId !== undefined) transcript?.scrollToEnd({ animated: false });
     if (!independent) void refreshSessions();
   }
 
@@ -452,7 +471,7 @@ function Chat() {
   }
 
   async function refreshSidebar() {
-    if (locked()) return;
+    if (busy()) return;
     activity.set({ kind: "managing-project" });
     try {
       await reloadProjects();
@@ -462,14 +481,11 @@ function Chat() {
     }
   }
 
-  function openSettings(initialSection: SettingsSection = "general", focusBack = false) {
-    if (locked()) return;
+  function openSettings() {
     if (settingsOpen()) {
-      if (focusBack) settingsBackButton?.focus();
+      Window.get("settings")?.focus();
       return;
     }
-    initialSettingsSection = initialSection;
-    focusOnSettingsOpen = focusBack;
     batch(() => {
       composerPopup.set(undefined);
       projectMenu.set(undefined);
@@ -478,17 +494,10 @@ function Chat() {
     });
   }
 
-  function closeSettings() {
-    if (locked()) return;
-    settingsOpen.set(false);
-    composer?.focus();
-  }
-
   async function changeProject(directory?: string, sessionId?: string) {
-    if (locked()) return;
+    if (busy()) return;
     if (directory !== undefined && directory === project()?.path) {
       if (sessionId !== undefined) await openSession(sessionId);
-      else if (settingsOpen()) closeSettings();
       else {
         animateSidebar();
         projectExpanded.update((expanded) => !expanded);
@@ -506,7 +515,6 @@ function Chat() {
       projectError.set("");
       animateSidebar();
       activateConversation(next, false, sessionId, opened?.messages);
-      settingsOpen.set(false);
       changed = true;
       if (directory === undefined) await reloadProjects();
     } catch (error: unknown) {
@@ -519,8 +527,7 @@ function Chat() {
   }
 
   async function openIndependentChat(id?: string) {
-    if (locked()) return;
-    settingsOpen.set(false);
+    if (busy()) return;
     if (independentChat() && id === activeId() && (id !== undefined || landing())) {
       composer?.focus();
       return;
@@ -539,12 +546,12 @@ function Chat() {
   }
 
   function changeProjectMenu(path: string, open: boolean) {
-    if (open && !locked()) projectMenu.set(path);
+    if (open && !busy()) projectMenu.set(path);
     else if (!open && projectMenu() === path) projectMenu.set(undefined);
   }
 
   async function projectAction(path: string, action: ProjectAction) {
-    if (locked()) return;
+    if (busy()) return;
     if (action === "new-chat") {
       if (path === project()?.path) await openSession();
       else await changeProject(path);
@@ -573,7 +580,7 @@ function Chat() {
   }
 
   async function changeArchive(path: string, archived: boolean) {
-    if (locked()) return;
+    if (busy()) return;
     const previousPath = project()?.path;
     activity.set({ kind: "managing-project" });
     try {
@@ -590,20 +597,17 @@ function Chat() {
     } finally {
       void refreshRecentSessions();
       activity.set({ kind: "idle" });
-      if (settingsOpen()) settingsBackButton?.focus();
-      else if (project() && previousPath !== project()?.path) composer?.focus();
-      else addProjectButton?.focus();
+      if (archived) {
+        if (project() && previousPath !== project()?.path) composer?.focus();
+        else addProjectButton?.focus();
+      }
     }
   }
 
-  async function confirmDeleteProject() {
-    const target = deleteTarget();
-    if (!target || busy()) return;
+  async function deleteProject(target: ArchivedProject) {
+    if (busy()) return;
     const { project: { path }, chatCount, generation } = target;
-    batch(() => {
-      activity.set({ kind: "managing-project" });
-      deleteTarget.set(undefined);
-    });
+    activity.set({ kind: "managing-project" });
     try {
       await conversation.deleteArchivedProject(path, chatCount, generation);
       drafts.delete(path);
@@ -620,7 +624,6 @@ function Chat() {
     } finally {
       void refreshRecentSessions();
       activity.set({ kind: "idle" });
-      settingsBackButton?.focus();
     }
   }
 
@@ -654,8 +657,7 @@ function Chat() {
   }
 
   async function openSession(id?: string) {
-    if (locked() || !project()) return;
-    settingsOpen.set(false);
+    if (busy() || !project()) return;
     if (id === activeId() && (id !== undefined || !messages().length)) {
       composer?.focus();
       return;
@@ -680,7 +682,7 @@ function Chat() {
   }
 
   async function addAttachments() {
-    if (locked() || editingModel()) return;
+    if (busy() || editingModel()) return;
     activity.set({ kind: "picking-attachments" });
     let added = false;
     try {
@@ -702,25 +704,24 @@ function Chat() {
   }
 
   function removeAttachment(path: string) {
-    if (locked()) return;
+    if (busy()) return;
     draft.update((current) => ({ ...current, files: current.files.filter((file) => file.path !== path) }));
     composer?.focus();
   }
 
   async function send(prompt = draft().text) {
-    if (locked() || editingModel() || !prompt.trim()) return;
+    if (busy() || editingModel() || !prompt.trim()) return;
     refreshModelCatalog();
     const selected = model();
     const modelProvider = selected?.route === "explicit" ? selected.option.provider ?? "" : undefined;
-    const effort = reasoning().value;
+    const turnEffort = effort();
     const pending = { text: prompt, files: draft().files };
     const displayPrompt = pending.files.length
       ? `${prompt}\n\n附件：${pending.files.map((file) => file.name).join("、")}`
       : prompt;
     batch(() => {
       activity.set({ kind: "sending", prompt: displayPrompt, approvals: [] });
-      streamingReasoning.set("");
-      streamingTools.set([]);
+      streamingTrace.set([]);
       draft.set(emptyDraft);
       notice.set(undefined);
     });
@@ -741,16 +742,15 @@ function Chat() {
         undefined,
         displayPrompt,
         modelProvider,
-        effort === "default" ? undefined : effort,
+        turnEffort,
         pending.files.map((file) => file.path),
-        (text) => {
-          if (activity().kind === "sending") streamingReasoning.update((previous) => previous + text);
-        },
-        (tool) => {
+        undefined,
+        undefined,
+        (item) => {
           if (activity().kind === "sending") {
-            streamingTools.update((previous) => {
+            streamingTrace.update((previous) => {
               const next = previous.slice();
-              next[tool.index] = tool;
+              next[item.index] = item;
               return next;
             });
           }
@@ -758,12 +758,12 @@ function Chat() {
       );
 
       batch(() => {
-        streamingReasoning.set("");
-        streamingTools.set([]);
+        streamingTrace.set([]);
         const { reply } = result;
         messages.update((items) => [...items, {
           prompt: displayPrompt, reply, reasoning: result.reasoning, tools: result.tools,
           trace: result.trace, context: result.context, usage: result.usage,
+          metrics: result.metrics, completedAtMs: result.completedAtMs,
         }]);
         if (result.sessionId) activeId.set(result.sessionId);
         warning.set(result.warning ?? "");
@@ -779,8 +779,7 @@ function Chat() {
       }
     } catch (error: unknown) {
       batch(() => {
-        streamingReasoning.set("");
-        streamingTools.set([]);
+        streamingTrace.set([]);
         draft.set(pending);
         notice.set({ kind: "error", message: `无法发送消息。 ${errorMessage(error)}` });
         activity.set({ kind: "idle" });
@@ -793,6 +792,14 @@ function Chat() {
     const turn = activity();
     if (turn.kind === "sending" && conversation.interrupt()) {
       activity.set({ ...turn, kind: "stopping", approvals: [] });
+    }
+  }
+
+  async function copyChatText(text: string, label: "会话标题" | "回复") {
+    try {
+      if (await Clipboard.writeText(text) === "failed") throw new Error("系统剪贴板无法写入。");
+    } catch (error: unknown) {
+      notice.set({ kind: "error", message: `无法复制${label}。 ${errorMessage(error)}` });
     }
   }
 
@@ -810,7 +817,7 @@ function Chat() {
     const previous = currentModelKey();
     batch(() => {
       model.set(selection);
-      if (previous !== currentModelKey()) reasoning.set(defaultReasoning);
+      if (previous !== currentModelKey()) selectedEffort.set(undefined);
     });
   }
 
@@ -819,12 +826,13 @@ function Chat() {
     const changed = JSON.stringify(next) !== JSON.stringify(catalog());
     if (!changed && !resetDiscovery) return;
     batch(() => {
+      const previous = currentModelKey();
+      catalog.set(next);
       if (changed) {
-        const previous = currentModelKey();
-        catalog.set(next);
         model.set(undefined);
-        if (previous !== currentModelKey()) reasoning.set(defaultReasoning);
+        if (previous !== currentModelKey()) selectedEffort.set(undefined);
       }
+      if (selectedEffort() !== effort()) selectedEffort.set(undefined);
       discovered.set(new Map());
       discoveryFeedback.set(undefined);
     });
@@ -856,50 +864,49 @@ function Chat() {
 
   function openModelPicker() {
     refreshModelCatalog();
-    void discoverModels(modelProviderOverride(), false);
+    browseProvider(currentModel()?.provider ?? catalog()?.configuredProvider ?? "");
+  }
+
+  function browseProvider(provider: string) {
+    batch(() => {
+      browsedProvider.set(provider);
+      providerMenu.set(false);
+      editingModel.set(false);
+      modelSearch.set("");
+      discoveryFeedback.set(undefined);
+    });
+    void discoverModels(provider, false);
   }
 
   function chooseModel(value: string | null) {
-    const action = discoveryActions().find((candidate) => candidate.value === value);
-    if (action) {
-      void discoverModels(action.provider, true);
-    } else if (value === customModelValue) {
-      batch(() => {
-        modelDraft.set(model()?.option.model ?? "");
-        editingModel.set(true);
-      });
-    } else if (value !== null) {
-      const selected = modelOptions().get(value);
-      if (selected) {
-        const configured = catalog()?.current;
-        selectModel(configured && modelKey(configured) === value ? undefined : { option: selected, route: "explicit" });
-        discoveryFeedback.set(undefined);
-      }
-    }
+    const selected = value ? modelOptions().get(value) : undefined;
+    if (!selected) return;
+    const configured = catalog()?.current;
+    selectModel(configured && modelKey(configured) === value ? undefined : { option: selected, route: "explicit" });
+    discoveryFeedback.set(undefined);
   }
 
   function saveModel() {
     const id = modelDraft().trim();
-    const selection = model();
-    const provider = selection ? selection.option.provider : catalog()?.configuredProvider;
-    const option = provider == null ? { model: id } : { model: id, provider };
-    const current = catalog()?.current;
-    const route = selection?.route ?? "configured";
-    const override = id && (route === "explicit" || !current || modelKey(option) !== modelKey(current));
-    selectModel(override ? { option, route } : undefined);
+    if (!id) return;
+    const provider = browsedProvider();
+    const option = provider ? { model: id, provider } : { model: id };
+    const configured = catalog()?.current;
+    selectModel(configured && modelKey(configured) === modelKey(option) ? undefined : { option, route: "explicit" });
     editingModel.set(false);
+    modelSearch.set("");
   }
 
   function changeComposerPopup(popup: ComposerPopup, open: boolean) {
     if (!open && composerPopup() !== popup) return;
     batch(() => {
       composerPopup.set(open ? popup : undefined);
-      if (!open || popup === "context") editingModel.set(false);
+      if (!open || popup !== "model") editingModel.set(false);
     });
   }
 
   effect(() => {
-    if (locked()) {
+    if (busy()) {
       batch(() => {
         composerPopup.set(undefined);
         projectMenu.set(undefined);
@@ -907,29 +914,23 @@ function Chat() {
       });
     }
     if (runningTurn()?.kind === "sending") {
-      keymap.bind("escape", stop, { when: "always", overFocused: true });
+      keymap.bind(desktopShortcuts.stop, stop, { when: "always", overFocused: true });
     }
   });
-  keymap.bind("mod+n", () => { void openIndependentChat(); }, { when: "always" });
-  keymap.bind("mod+,", () => openSettings("general", true), { when: "always", overFocused: true });
-  keymap.bind("mod+alt+b", toggleWorkspace, { when: "always", overFocused: true });
+  keymap.bind(desktopShortcuts.newChat, () => { void openIndependentChat(); }, { when: "always" });
+  keymap.bind(desktopShortcuts.settings, openSettings, { when: "always", overFocused: true });
+  keymap.bind(desktopShortcuts.workspace, toggleWorkspace, { when: "always", overFocused: true });
   effect(() => {
     void reloadProjects().finally(() => activity.set({ kind: "idle" }));
     void refreshRecentSessions();
-  });
-
-  const deleteDescription = computed(() => {
-    const target = deleteTarget();
-    if (!target) return "";
-    return `将从 Yoke 删除「${target.project.name}」及其 ${target.chatCount} 个聊天。删除后无法恢复，磁盘上的项目文件会保留。`;
   });
 
   const conversationColumn = "w-full max-w-[768px] mx-auto px-6";
 
   return (
     <View class="flex-1 flex-row" onLayout={({ bounds }) => frameWidth.set(bounds.size.width)}>
-      <View class="shrink-0 flex-col border-r" accessibilityElementsHidden={settingsOpen()}
-        style={{ width: sidebarWidth(), display: settingsOpen() ? "none" : "flex", backgroundColor: desktopColors.sidebar, borderColor: desktopColors.rule }}>
+      <View class="shrink-0 flex-col border-r"
+        style={{ width: sidebarWidth(), backgroundColor: desktopColors.sidebar, borderColor: desktopColors.rule }}>
         <View class={`h-14 shrink-0 flex-row items-center ${sidebarCollapsed() ? "justify-center" : "justify-between px-4"}`}>
           <If when={!sidebarCollapsed()}>
             <Text class="text-xl font-bold" style={{ color: desktopColors.ink, letterSpacing: -0.7 }}>Yoke</Text>
@@ -953,7 +954,7 @@ function Chat() {
           <Button
             testID="new-conversation"
             accessibilityLabel="新建聊天"
-            tooltip={`新建不关联项目的聊天 · ${keymap.label("mod+n")}`}
+            tooltip={`新建不关联项目的聊天 · ${keymap.label(desktopShortcuts.newChat)}`}
             variant="outline"
             size="lg"
             icon={SquarePen}
@@ -961,7 +962,7 @@ function Chat() {
               backgroundColor: desktopColors.paper, backgroundImage: "none", boxShadow: "none", borderColor: desktopColors.rule,
               ...(sidebarCollapsed() ? { width: 34, paddingHorizontal: 0 } : { justifyContent: "flex-start" }),
             }}
-            disabled={locked()}
+            disabled={busy()}
             onPress={() => { void openIndependentChat(); }}
           >
             {sidebarCollapsed() ? undefined : "新建聊天"}
@@ -985,7 +986,7 @@ function Chat() {
               variant="ghost"
               size="sm"
               icon={Plus}
-              disabled={locked()}
+              disabled={busy()}
               onPress={() => { void changeProject(); }}
             />
           </View>
@@ -993,21 +994,21 @@ function Chat() {
           <ProjectSidebar
             projects={projects().active}
             selectedPath={project()?.path}
-            activeId={settingsOpen() ? undefined : activeId()}
+            activeId={activeId()}
             sessions={sessions()}
             recent={recentSessions()}
             expanded={projectExpanded()}
             menuPath={projectMenu()}
-            disabled={locked()}
+            disabled={busy()}
             onOpenProject={(path) => { void changeProject(path); }}
             onOpenChat={(path, id) => { void (path ? changeProject(path, id) : openIndependentChat(id)); }}
             onMenuChange={changeProjectMenu}
             onAction={(path, action) => { void projectAction(path, action); }}
           />
-          <If when={!settingsOpen() && projectError()}>
+          <If when={projectError()}>
             <View class="gap-2 border-t border-border p-4">
               <Text role="alert" class="text-xs text-destructive">{projectError()}</Text>
-              <Button size="sm" variant="outline" disabled={locked()} onPress={() => { void refreshSidebar(); }}>刷新项目列表</Button>
+              <Button size="sm" variant="outline" disabled={busy()} onPress={() => { void refreshSidebar(); }}>刷新项目列表</Button>
             </View>
           </If>
           <If when={historyError() || recentError()}>
@@ -1030,7 +1031,7 @@ function Chat() {
           <Button
             testID="open-settings"
             accessibilityLabel="设置"
-            tooltip={`设置 · ${keymap.label("mod+,")}`}
+            tooltip={`设置 · ${keymap.label(desktopShortcuts.settings)}`}
             variant="ghost"
             size="lg"
             icon={Settings}
@@ -1045,8 +1046,7 @@ function Chat() {
               } : null,
             ]}
             selected={settingsOpen()}
-            disabled={locked()}
-            onPress={() => openSettings()}
+            onPress={openSettings}
           >
             {sidebarCollapsed() ? undefined : "设置"}
           </Button>
@@ -1058,37 +1058,7 @@ function Chat() {
         handleThumbClass="h-6 w-0.5 rounded-full bg-muted-foreground opacity-40 group-hover:opacity-80"
         handleAccessibilityLabel="调整右侧栏宽度">
       <ResizablePanel minSize={workspaceInline() ? minConversationWidth : 0} class="min-h-0">
-      <View class="min-w-0 flex-1" style={{ backgroundColor: desktopColors.workspace }} onLayout={({ bounds }) => compactSettings.set(bounds.size.width < 600)}>
-      <If when={settingsOpen()}>
-        <SettingsPage
-          archived={projects().archived}
-          compact={compactSettings()}
-          initialSection={initialSettingsSection}
-          appearance={appearance()}
-          onAppearanceChange={changeAppearance}
-          disabled={locked()}
-          error={projectError()}
-          backButtonRef={(node) => {
-            settingsBackButton = node;
-            if (node && focusOnSettingsOpen) {
-              focusOnSettingsOpen = false;
-              node.focus();
-            }
-          }}
-          onBack={closeSettings}
-          loadUsage={(boundaries) => conversation.usageByDay(boundaries)}
-          fetchModels={(...args) => conversation.fetchProviderModels(...args)}
-          onSaveProviders={() => refreshModelCatalog(true)}
-          onRefresh={() => { void refreshSidebar(); }}
-          onRestore={(path) => { void changeArchive(path, false); }}
-          onDelete={(entry) => { if (!locked()) deleteTarget.set(entry); }}
-        />
-      </If>
-      <View
-        class="min-w-0 flex-1 flex-col"
-        style={{ display: settingsOpen() ? "none" : "flex" }}
-        accessibilityElementsHidden={settingsOpen()}
-      >
+      <View class="min-w-0 flex-1 flex-col" style={{ backgroundColor: desktopColors.workspace }}>
       <If when={sidebarCollapsed() && (projectError() || historyError() || recentError())}>
         <View class={`${conversationColumn} flex-row items-center justify-between gap-2 py-2`}>
           <Text role="alert" class="min-w-0 flex-1 text-sm text-destructive">{projectError() || historyError() || recentError()}</Text>
@@ -1096,74 +1066,68 @@ function Chat() {
         </View>
       </If>
       <View class="flex-1 min-w-0">
-        <View class="h-14 shrink-0 flex-row items-center gap-2 border-b px-4" style={{ borderColor: landing() ? "transparent" : desktopColors.rule, backgroundColor: desktopColors.workspace }}>
-          <View class="min-w-0 flex-1">
-            <If when={!landing()}>
-              <View class="min-w-0 flex-row items-center gap-2">
-                <If when={project()}>
-                  {(current) => (
-                    <View class="shrink flex-row items-center gap-2">
-                      <Icon icon={Folder} tint={desktopColors.quiet} size={15} />
-                      <Text class="max-w-32 shrink truncate text-sm text-muted-foreground" tooltip={current().displayPath}>{current().name}</Text>
-                      <View style={{ width: 1, height: 14, backgroundColor: desktopColors.rule }} />
-                    </View>
-                  )}
-                </If>
-                <Text role="header" class="min-w-0 flex-1 truncate text-sm font-semibold text-foreground" tooltip={title()}>{title()}</Text>
-              </View>
-            </If>
-          </View>
-          <If when={project()}><IconButton
-            testID="toggle-workspace-pane"
-            ref={(node) => { workspaceToggle = node; }}
-            icon={PanelRight}
-            size="sm"
-            accessibilityLabel={workspaceVisible() ? "收起右侧面板" : "打开右侧面板"}
-            accessibilityState={{ expanded: workspaceVisible() }}
-            tooltip={`${workspaceVisible() ? "收起右侧面板" : "打开右侧面板"} · ${keymap.label("mod+alt+b")}`}
-            style={{ backgroundColor: workspaceVisible() ? desktopColors.selected : "transparent" }}
-            onPress={toggleWorkspace}
-          /></If>
-        </View>
+        <ChatHeader
+          title={landing() ? undefined : title()}
+          project={project()}
+          workspaceOpen={workspaceOpen()}
+          onToggleWorkspace={toggleWorkspace}
+          workspaceButtonRef={(node) => { workspaceButton = node; }}
+          canNavigate={messages().length > 0}
+          onCopyTitle={() => { void copyChatText(title(), "会话标题"); }}
+          onFirst={() => jumpToTurn(0)}
+          onLatest={() => transcript?.scrollToEnd({ animated: !reduceMotion() })}
+        />
 
-        <List
-          ref={(node) => { transcript = node; }}
-          testID="transcript"
-          accessibilityLabel="聊天消息"
-          accessibilityElementsHidden={landing()}
-          class="min-h-0 flex-1"
-          style={{ display: landing() ? "none" : "flex" }}
-          each={messages()}
-          estimatedItemSize={200}
-          maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}
-          initialScrollAtEnd
-          contentClass="pt-8 pb-4"
-          footer={
-            <If when={runningTurn()}>
-              {(turn) => (
-                <View class={`${conversationColumn} gap-4 pb-3`}>
-                  <Prompt text={turn().prompt} />
-                  <TurnActivity reasoning={streamingReasoning()} tools={streamingTools()} live />
+        <View class="min-h-0 min-w-0 flex-1" style={{ display: landing() ? "none" : "flex" }}
+          onLayout={({ bounds }) => transcriptHeight.set(bounds.size.height)}>
+          <List
+            ref={(node) => { transcript = node; }}
+            testID="transcript"
+            accessibilityLabel="聊天消息"
+            accessibilityElementsHidden={landing()}
+            class="min-h-0 flex-1"
+            each={messages()}
+            keyExtractor={(_, index) => String(index)}
+            onViewableItemsChange={({ viewableItems }) => {
+              if (viewableItems.length) visibleTurn.set(Math.min(...viewableItems.map(({ index }) => index)));
+            }}
+            onScroll={({ offset, contentSize, size }) => transcriptAtEnd.set(offset.y + size.height >= contentSize.height - 16)}
+            estimatedItemSize={200}
+            maintainVisibleContentPosition={{ autoscrollToBottomThreshold: 40 }}
+            initialScrollAtEnd
+            contentClass="pt-8 pb-4"
+            footer={
+              <If when={runningTurn()}>
+                {(turn) => (
+                  <View class={`${conversationColumn} gap-4 pb-3`}>
+                    <Prompt text={turn().prompt} />
+                    <TurnActivity trace={streamingTrace()} open live turn={messages().length} onOpenLink={openChatLink} />
+                  </View>
+                )}
+              </If>
+            }
+            empty={
+              <If when={!runningTurn()}>
+                <View class={`${conversationColumn} pt-8`}>
+                  <Text class="text-sm text-muted-foreground">
+                    {activity().kind === "opening" ? "正在打开聊天…" : "此聊天还没有消息。"}
+                  </Text>
                 </View>
-              )}
-            </If>
-          }
-          empty={
-            <If when={!runningTurn()}>
-              <View class={`${conversationColumn} pt-8`}>
-                <Text class="text-sm text-muted-foreground">
-                  {activity().kind === "opening" ? "正在打开聊天…" : "此聊天还没有消息。"}
-                </Text>
+              </If>
+            }
+          >
+            {(message, index) => (
+              <View class={conversationColumn}>
+                <ChatTurn message={message()} index={index()} processOpen={openProcesses().has(index())}
+                  onToggleProcess={() => toggleProcess(index())}
+                  onCopy={(reply) => { void copyChatText(reply, "回复"); }} onOpenLink={openChatLink} />
               </View>
-            </If>
-          }
-        >
-          {(message) => (
-            <View class={conversationColumn}>
-              <ChatTurn message={message()} />
-            </View>
-          )}
-        </List>
+            )}
+          </List>
+          <If when={turnMarkers().length > 1 && transcriptHeight() > 60}>
+            <TurnNavigator turns={turnMarkers()} active={activeTurn()} height={transcriptHeight()} onJump={jumpToTurn} />
+          </If>
+        </View>
 
         <If when={landing()}><View class="min-h-0 flex-1" /></If>
         <View class={`${conversationColumn} shrink-0 gap-3 pb-5`}>
@@ -1174,7 +1138,7 @@ function Chat() {
           </If>
           <If when={landing()}>
             <View class="self-start">
-              <Select value={draftScope()} disabled={locked()} onChange={({ value }) => {
+              <Select value={draftScope()} disabled={busy()} onChange={({ value }) => {
                 if (value === addProjectValue) void changeProject();
                 else if (value === independentChatValue) void openIndependentChat();
                 else if (value && value !== project()?.path) void changeProject(value);
@@ -1208,7 +1172,9 @@ function Chat() {
                   <Text class="text-sm font-semibold" style={{ color: colors.warning }}>需要批准 · {request().tool}</Text>
                 </View>
                 <Scroll class="max-h-24">
-                  <Text class="text-sm text-foreground" style={{ userSelect: "text" }}>{request().summary}</Text>
+                  <SelectableContent copyLabel="复制审批详情" copyText={request().summary}>
+                    <Text class="text-sm text-foreground">{request().summary}</Text>
+                  </SelectableContent>
                 </Scroll>
                 <View class="flex-row flex-wrap justify-end items-center gap-2">
                   <Button
@@ -1269,7 +1235,7 @@ function Chat() {
                         tooltip={`移除 ${file().name}`}
                         icon={X}
                         size="xs"
-                        disabled={locked()}
+                        disabled={busy()}
                         onPress={() => removeAttachment(file().path)}
                       />
                     </View>
@@ -1286,7 +1252,7 @@ function Chat() {
               multiline
               grow={6}
               variant="ghost"
-              readonly={locked()}
+              readonly={busy()}
               autoCapitalize="none"
               autoCorrect={false}
               value={draft().text}
@@ -1310,12 +1276,12 @@ function Chat() {
                   tooltip="添加附件 · 图片、PDF 或文本"
                   icon={Plus}
                   size="lg"
-                  disabled={locked() || editingModel()}
+                  disabled={busy() || editingModel()}
                   onPress={() => { void addAttachments(); }}
                 />
                 <Select
                   value={permission().value}
-                  disabled={locked() || editingModel()}
+                  disabled={busy() || editingModel()}
                   onChange={({ value }) => {
                     const selected = permissions.find((option) => option.value === value);
                     if (selected) permission.set(selected);
@@ -1337,7 +1303,7 @@ function Chat() {
 
               <View class="min-w-0 flex-row shrink items-center justify-end gap-1">
                 <ContextButton
-                  usage={messages().at(-1)?.context}
+                  usage={stats().context}
                   hasMessages={messages().length > 0}
                   open={composerPopup() === "context"}
                   onOpenChange={(open) => changeComposerPopup("context", open)}
@@ -1352,12 +1318,12 @@ function Chat() {
                       testID="model-settings"
                       variant="ghost"
                       size="sm"
-                      accessibilityLabel={`模型：${modelName()}，思考深度：${reasoning().title}`}
-                      accessibilityHint="打开模型与思考深度设置"
-                      disabled={locked()}
+                      accessibilityLabel={currentModel() ? [`模型：${modelName()}`, depthCaption()].filter(Boolean).join(" · ") : "选择模型"}
+                      accessibilityHint={depthCaption() ? "选择模型与 Reasoning effort" : "选择模型"}
+                      disabled={busy()}
                       style={{
                         flexShrink: 1,
-                        maxWidth: 216,
+                        maxWidth: 260,
                         minWidth: 0,
                         height: 32,
                         paddingHorizontal: 8,
@@ -1367,24 +1333,32 @@ function Chat() {
                       <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">
                         {currentModel()?.model ?? "选择模型"}
                       </Text>
-                      <If when={reasoning().value !== "default"}>
-                        <Text class="shrink-0 text-xs text-muted-foreground">· {reasoning().title}</Text>
+                      <If when={currentModel() && depthCaption()}>
+                        {(caption) => <Text testID="model-effort-caption" class="shrink-0 text-xs text-muted-foreground">· {caption()}</Text>}
                       </If>
                       <Icon icon={ChevronDown} size={14} tint="muted-foreground" />
                     </Button>
                   </PopoverTrigger>
-                  <PopoverContent placement="top" align="end" offset={9} margin={12} width={288}>
-                    <View class="gap-3">
-                      <View class="gap-1.5">
-                        <View class="flex-row items-center justify-between gap-2">
-                          <Text class="text-xs font-semibold text-foreground">模型</Text>
-                          <If when={usesGlobalModelCatalog() && !editingModel()}>
-                            <Button variant="ghost" size="sm"
-                              disabled={discovered().get("")?.kind === "loading"}
-                              onPress={() => { void discoverModels("", true); }}>
-                              刷新模型
-                            </Button>
-                          </If>
+                  <PopoverContent placement="top" align="end" offset={8} margin={12} width={288}
+                    style={{ padding: 4, borderRadius: 10, gap: 0 }}>
+                    <If when={providerMenu()} else={
+                      <View class="gap-1">
+                        <View class="flex-row items-center gap-1 border-b border-border pb-1">
+                          <Button testID="model-provider" variant="ghost" size="sm"
+                            accessibilityLabel={`服务商 · ${browsedProvider() || "顶层配置"}`}
+                            disabled={providerOptions().length <= 1}
+                            style={{ height: 32, flex: 1, minWidth: 0, justifyContent: "flex-start", paddingHorizontal: 8 }}
+                            disabledStyle={{ opacity: 1 }}
+                            onPress={() => providerMenu.set(true)}>
+                            <Text class="shrink-0 text-xs text-muted-foreground">服务商</Text>
+                            <Text class="min-w-0 shrink truncate text-sm font-medium text-foreground">{browsedProvider() || "顶层配置"}</Text>
+                            <If when={providerOptions().length > 1}><Icon icon={ChevronRight} size={12} tint={desktopColors.quiet} /></If>
+                          </Button>
+                          <IconButton testID="fetch-models" size="sm" icon={RotateCcw} accessibilityLabel="获取模型" tooltip="获取模型"
+                            disabled={discovered().get(browsedProvider())?.kind === "loading"}
+                            onPress={() => { void discoverModels(browsedProvider(), true); }} />
+                          <IconButton size="sm" icon={Plus} accessibilityLabel="输入模型 ID" tooltip="输入模型 ID"
+                            onPress={() => { modelDraft.set(modelSearch()); editingModel.set(true); }} />
                         </View>
                         <If when={editingModel()} else={
                           <Command
@@ -1393,16 +1367,16 @@ function Chat() {
                             accessibilityLabel="模型列表"
                             searchAccessibilityLabel="搜索模型"
                             placeholder="搜索模型"
-                            autoFocus
+                            query={modelSearch()} onQueryChange={({ query }) => modelSearch.set(query)}
                             onSelect={({ id }) => chooseModel(id)}
                             onCancel={() => changeComposerPopup("model", false)}
-                            searchPrefix={<Icon icon={Search} size={14} tint={desktopColors.quiet} />}
-                            searchBarClass="focus-within:border-ring"
-                            searchBarStyle={{
-                              flexDirection: "row", alignItems: "center",
-                              gap: 6, paddingHorizontal: 8, marginBottom: 4, borderRadius: 7,
-                              borderWidth: 1, borderColor: desktopColors.rule, backgroundColor: desktopColors.sidebar,
-                            }}
+                            searchPrefix={
+                              <View class="flex-row items-center gap-3">
+                                <Text class="text-xs text-muted-foreground">模型</Text>
+                                <Icon icon={Search} size={13} tint={desktopColors.quiet} />
+                              </View>
+                            }
+                            searchBarStyle={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8 }}
                             searchClass="min-w-0 flex-1"
                             searchStyle={[modelSearchLook.searchStyle, {
                               marginBottom: 0, paddingHorizontal: 0, borderWidth: 0,
@@ -1413,21 +1387,12 @@ function Chat() {
                             itemStyle={modelListLook.itemStyle}
                             separatorStyle={{ height: 1, backgroundColor: desktopColors.rule }}
                             empty={<ListboxEmpty label="没有匹配的模型" />}
-                            renderGroup={(group) => <ListboxHeader group={{ title: group.heading }} />}
-                            renderItem={(item) => {
-                              const option = modelOptions().get(item.id);
-                              return (
-                                <View class="min-h-8 min-w-0 flex-row items-center gap-2 px-2">
-                                  <Text class="min-w-0 flex-1 truncate text-sm text-foreground">{option?.model ?? item.label}</Text>
-                                  <If when={option?.provider}>
-                                    <Text class="min-w-0 truncate text-xs text-muted-foreground" style={{ maxWidth: "35%" }}>{option?.provider}</Text>
-                                  </If>
-                                  <View class="w-4 shrink-0 items-center">
-                                    <If when={item.checked}><Icon icon={Check} size={14} tint={desktopColors.brand} /></If>
-                                  </View>
-                                </View>
-                              );
-                            }}
+                            renderItem={(item) => (
+                              <View class="min-h-8 min-w-0 flex-row items-center gap-2 px-2">
+                                <Text class="min-w-0 flex-1 truncate text-sm text-foreground">{item.label}</Text>
+                                <If when={item.checked}><Icon icon={Check} size={14} tint={desktopColors.quiet} /></If>
+                              </View>
+                            )}
                           />
                         }>
                           <View class="gap-2">
@@ -1454,24 +1419,48 @@ function Chat() {
                             <Text
                               testID="model-discovery-status"
                               role={status().warning ? "alert" : "summary"}
-                              class="text-xs"
+                              class="px-2 text-xs"
                               style={{ color: status().warning ? colors.warning : colors.mutedForeground }}
                             >
                               {status().message}
                             </Text>
                           )}
                         </If>
+                        <If when={currentModel() && (currentModel()?.provider ?? "") === browsedProvider() && !editingModel() ? depthCaption() : undefined}>
+                          {(caption) => <Each of={[currentModelKey()]}>
+                            {() => <ReasoningPicker caption={caption()} levels={reasoningInfo().levels} index={depthIndex()}
+                              overridden={effort() !== undefined} onSelect={changeDepth} onReset={() => selectedEffort.set(undefined)} />}
+                          </Each>}
+                        </If>
                       </View>
-                      <View class="h-px" style={{ backgroundColor: colors.line }} />
-                      <ReasoningSlider option={reasoning()} onChange={reasoning.set} />
-                    </View>
+                    }>
+                      <View class="gap-1">
+                        <Button variant="ghost" size="sm" style={{ justifyContent: "flex-start" }}
+                          onPress={() => providerMenu.set(false)}>
+                          <Icon icon={ChevronLeft} size={14} tint={desktopColors.quiet} />
+                          <Text class="text-sm text-foreground">服务商</Text>
+                        </Button>
+                        <Scroll class="border-t border-border" style={{ maxHeight: 200 }}>
+                          <Each of={providerOptions()}>
+                            {(route) => (
+                              <Button testID={`model-provider-${route()}`} variant="ghost" size="sm"
+                                style={{ justifyContent: "space-between", height: 32 }}
+                                onPress={() => browseProvider(route())}>
+                                <Text class="text-sm text-foreground">{route() || "顶层配置"}</Text>
+                                <If when={route() === browsedProvider()}><Icon icon={Check} size={14} tint={desktopColors.quiet} /></If>
+                              </Button>
+                            )}
+                          </Each>
+                        </Scroll>
+                      </View>
+                    </If>
                   </PopoverContent>
                 </Popover>
                 <If when={runningTurn()} else={
                   <RoundButton
                     testID="send-message"
                     accessibilityLabel="发送"
-                    tooltip={`发送 · ${keymap.label("enter")}`}
+                    tooltip={`发送 · ${keymap.label(desktopShortcuts.send)}`}
                     side={32}
                     disabled={!canSend()}
                     onPress={() => { void send(); }}
@@ -1500,9 +1489,11 @@ function Chat() {
               </View>
             </View>
           </Card>
+          <SessionFooter stats={stats()}
+            open={footerPopup()}
+            onOpenChange={changeComposerPopup} />
         </View>
         <If when={landing()}><View class="min-h-0" style={{ flexGrow: 1.5 }} /></If>
-      </View>
       </View>
       </View>
 
@@ -1516,71 +1507,78 @@ function Chat() {
       </ResizablePanel>
       </ResizablePanelGroup>
 
-      <If when={workspaceVisible()}>
+      <If when={workspaceOpen()}>
         <WorkspacePane
-          projectPath={project()?.path ?? ""}
+          projectPath={project()?.path ?? conversation.project().path}
+          showFiles={canBrowseFiles()}
+          showChanges={!!project()}
           frameWidth={frameWidth()}
-          width={narrowFrame() ? Math.min(540, Math.max(280, frameWidth() - 40)) : inlineWorkspaceWidth()}
+          width={narrowFrame() ? Math.min(540, Math.max(280, frameWidth() - sidebarWidth())) : inlineWorkspaceWidth()}
           running={busy()}
           overlay={narrowFrame()}
-          tab={workspaceTab()}
+          tab={activeWorkspaceTab()}
           onTabChange={workspaceTab.set}
+          file={workspaceFile()}
+          onFileChange={workspaceFile.set}
+          webUrl={workspaceUrl()}
+          onOpenUrl={workspaceUrl.set}
           loadFiles={(path) => conversation.workspaceFiles(path)}
           loadPreview={(path) => conversation.workspaceFilePreview(path)}
           loadGit={() => conversation.gitStatus()}
           loadDiff={(path, group) => conversation.gitDiff(path, group)}
-          onClose={() => { workspaceOpen.set(false); workspaceToggle?.focus(); }}
+          onClose={closeWorkspace}
         />
       </If>
 
-      <Dialog
-        open={!!deleteTarget()}
-        onOpen={() => cancelDeleteButton?.focus()}
-        onOpenChange={({ open }) => { if (!open) deleteTarget.set(undefined); }}
+      <Window
+        id="settings"
+        parent="main"
+        title="Yoke 设置"
+        titleBar={platform.os === "macos" ? { style: "hidden", height: 48 } : undefined}
+        open={settingsOpen()}
+        onOpenChange={({ open, reason }) => {
+          settingsOpen.set(open);
+          if (!open && (reason === "closePress" || reason === "escape")) Window.get("main")?.focus();
+        }}
+        defaultPosition="parentCenter"
+        defaultSize={{ width: 860, height: 620 }}
+        minSize={{ width: 640, height: 420 }}
+        restoreBounds
+        resizable
+        movable
+        closeOnEscape
       >
-        <DialogContent
-          testID="project-delete-dialog"
-          role="alertdialog"
-          accessibilityLabel="删除归档项目？"
-          accessibilityDescription={deleteDescription()}
-          animation={reduceMotion() ? "none" : "fade"}
-          closeOnBackdropPress={false}
-          width={400}
-        >
-          <DialogTitle>删除归档项目？</DialogTitle>
-          <Text testID="project-delete-details" class="text-sm leading-6 text-muted-foreground">
-            {deleteDescription()}
-          </Text>
-          <DialogFooter>
-            <Button
-              ref={(node) => { cancelDeleteButton = node; }}
-              testID="cancel-delete-project"
-              onPress={() => deleteTarget.set(undefined)}
-            >
-              取消
-            </Button>
-            <Button
-              testID="confirm-delete-project"
-              variant="destructive"
-              onPress={() => { void confirmDeleteProject(); }}
-            >
-              删除项目
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        <SettingsPage
+          archived={projects().archived}
+          appearance={appearance()}
+          onAppearanceChange={changeAppearance}
+          disabled={busy()}
+          error={projectError()}
+          loadUsage={(boundaries) => conversation.usageByDay(boundaries)}
+          fetchModels={(...args) => conversation.fetchProviderModels(...args)}
+          onSaveProviders={() => refreshModelCatalog(true)}
+          onRefresh={() => { void refreshSidebar(); }}
+          onRestore={(path) => { void changeArchive(path, false); }}
+          onDelete={(entry) => { void deleteProject(entry); }}
+        />
+      </Window>
     </View>
   );
 }
 
 function Desktop() {
   const open = signal(true);
-  if (platform.os === "macos") {
-    cleanup(host.on("reopen", () => {
+  const mac = platform.os === "macos";
+  if (mac) {
+    void setAppIcon().catch((error: unknown) => console.warn("设置 Dock 图标失败", error));
+    const reopen = () => {
       const window = Window.get("main");
       if (window) window.focus();
       else open.set(true);
-    }));
+    };
+    // NSH's development host emits the application event. Yoke's GPUI Kit host uses its channel.
+    cleanup(Application.on("reopen", reopen));
+    cleanup(host.on("reopen", reopen));
   }
 
   return (
@@ -1589,6 +1587,13 @@ function Desktop() {
       title="Yoke"
       open={open()}
       onOpenChange={({ open: visible }) => open.set(visible)}
+      closeOnPress={!mac}
+      onClosePress={() => {
+        if (mac) {
+          Window.get("settings")?.close();
+          Window.get("main")?.hide();
+        }
+      }}
       defaultSize={{ width: 1120, height: 760 }}
       minSize={{ width: 680, height: 480 }}
     >

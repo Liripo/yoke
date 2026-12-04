@@ -1,28 +1,27 @@
-import { batch, computed, keymap, Scroll, signal, Text, View } from "nsh";
+import { batch, computed, platform, reduceMotion, Scroll, signal, Text, View } from "nsh";
 import type { JSX, ViewRef } from "nsh";
+import { currentWindow } from "nsh/desktop";
 import { Conversation } from "yoke/native";
 
 import { ProviderSettings } from "./ProviderSettings";
 import type { ArchivedProject } from "./ProjectSidebar";
 import { UsageSettings } from "./UsageSettings";
+import { desktopShortcuts } from "./shortcuts";
 import { colors } from "./shadcn/theme";
 import { Button, IconButton } from "./shadcn/ui/button";
 import { Card } from "./shadcn/ui/card";
+import { Dialog, DialogContent, DialogFooter, DialogTitle } from "./shadcn/ui/dialog";
 import { Input } from "./shadcn/ui/input";
-import { ArrowLeft, Check, File, Folder, Icon, Search, Settings, Undo2, X, type IconNode } from "./shadcn/ui/lib/icons";
+import { Check, File, Folder, Icon, Search, Settings, Undo2, X, type IconNode } from "./shadcn/ui/lib/icons";
 import { desktopColors } from "./theme";
 import type { DesktopAppearance } from "./theme";
 
 type SettingsPageProps = {
   archived: ArchivedProject[];
-  compact: boolean;
-  initialSection: SettingsSection;
   appearance: DesktopAppearance;
   onAppearanceChange: (mode: DesktopAppearance) => Promise<void>;
   disabled: boolean;
   error: string;
-  backButtonRef: (node: ViewRef | undefined) => void;
-  onBack: () => void;
   loadUsage: Conversation["usageByDay"];
   fetchModels: Conversation["fetchProviderModels"];
   onSaveProviders: () => void;
@@ -127,16 +126,16 @@ const sections = [
   { id: "general", title: "通用", keywords: "外观 主题 浅色 深色 系统 配置 文件 general appearance theme config", icon: Settings, group: "app" },
   { id: "models", title: "模型设置", keywords: "提供商 服务 连接 密钥 地址 默认 刷新 model provider api endpoint", icon: ModelIcon, group: "app" },
   { id: "shortcuts", title: "键盘快捷键", keywords: "按键 新建聊天 发送 停止 右侧面板 keyboard shortcut", icon: ShortcutIcon, group: "app" },
-  { id: "usage", title: "用量统计", keywords: "消耗 历史 缓存 今日 token usage", icon: UsageIcon, group: "workspace" },
+  { id: "usage", title: "用量统计", keywords: "活动 热力图 消耗 历史 缓存 今日 token usage heatmap", icon: UsageIcon, group: "workspace" },
   { id: "archives", title: "归档项目", keywords: "恢复 删除 工作区 历史 聊天 archive restore project", icon: Folder, group: "workspace" },
 ] as const;
 
-export type SettingsSection = (typeof sections)[number]["id"];
+type SettingsSection = (typeof sections)[number]["id"];
 
 const sectionGroups = [{ id: "app", title: "应用" }, { id: "workspace", title: "工作区" }] as const;
 const settingsCard = () => ({ paddingVertical: 0, gap: 0, borderColor: desktopColors.rule, boxShadow: "none" as const });
 
-function SettingsNavigation(props: { compact: boolean; selected: SettingsSection; onSelect: (section: SettingsSection) => void }) {
+function SettingsNavigation(props: { compact: boolean; titleBarHeight: number; selected: SettingsSection; onSelect: (section: SettingsSection) => void }) {
   const query = signal("");
   const results = computed(() => {
     const terms = query().trim().toLowerCase().split(/\s+/).filter(Boolean);
@@ -149,11 +148,15 @@ function SettingsNavigation(props: { compact: boolean; selected: SettingsSection
   }
 
   return (
-    <View class="min-h-0 shrink-0 border-r" accessibilityLabel="设置分类" style={{ width: props.compact ? 154 : 220, backgroundColor: desktopColors.sidebar, borderColor: desktopColors.rule }}>
-      <View class="shrink-0 flex-row items-center gap-2 px-3 pt-4 pb-2">
+    <View class="min-h-0 shrink-0 border-r" role="navigation" accessibilityLabel="设置分类"
+      style={{ width: props.compact ? 158 : 196, backgroundColor: desktopColors.sidebar, borderColor: desktopColors.rule }}>
+      <If when={props.titleBarHeight > 0}>
+        <View class="shrink-0" desktop={{ windowDrag: true }} style={{ height: props.titleBarHeight }} />
+      </If>
+      <View class="shrink-0 flex-row items-center gap-2 px-3 pb-2" style={{ paddingTop: props.titleBarHeight ? 0 : 12 }}>
         <Icon icon={Search} size={15} tint={desktopColors.quiet} />
         <Input
-          testID="settings-search" accessibilityLabel="搜索设置" placeholder="搜索设置"
+          testID="settings-search" accessibilityLabel="搜索设置" placeholder="搜索设置" autoFocus
           value={query()} onChange={({ value }) => query.set(value)} submitBehavior="submit"
           onSubmit={() => { const first = results()[0]; if (first) select(first.id); }}
           style={{ flex: 1, minWidth: 0, backgroundColor: desktopColors.paper, borderColor: desktopColors.rule, paddingHorizontal: 8 }}
@@ -293,28 +296,53 @@ function GeneralSettings(props: {
 }
 
 const shortcutEntries = [
-  { title: "新建聊天", detail: "开始不关联项目的聊天", chord: "mod+n" },
-  { title: "打开设置", detail: "打开桌面设置", chord: "mod+," },
-  { title: "切换右侧面板", detail: "显示或隐藏工作区面板", chord: "mod+alt+b" },
-  { title: "发送消息", detail: "输入框聚焦时", chord: "enter" },
-  { title: "停止运行", detail: "任务正在执行时", chord: "escape" },
+  { title: "新建聊天", detail: "开始不关联项目的聊天", chord: desktopShortcuts.newChat },
+  { title: "打开设置", chord: desktopShortcuts.settings },
+  { title: "切换右侧面板", chord: desktopShortcuts.workspace },
+  { title: "发送消息", detail: "输入框聚焦时", chord: desktopShortcuts.send },
+  { title: "输入框换行", chord: desktopShortcuts.newline },
+  { title: "停止运行", detail: "任务正在执行时", chord: desktopShortcuts.stop },
 ] as const;
+
+function shortcutKeyLabels(chord: string) {
+  const mac = platform.os === "macos";
+  const labels = new Map([
+    ["mod", mac ? "Command" : "Ctrl"],
+    ["alt", mac ? "Option" : "Alt"],
+    ["shift", "Shift"],
+    ["enter", mac ? "Return" : "Enter"],
+    ["escape", "Esc"],
+  ]);
+  return chord.split("+").map((key) => labels.get(key) ?? key.toUpperCase());
+}
 
 function ShortcutSettings() {
   return (
     <Card style={settingsCard()}>
       <Each of={shortcutEntries} key={(entry) => entry.chord}>
-        {(entry, index) => (
-          <View class={`min-w-0 flex-row items-center gap-3 px-4 py-3 ${index() ? "border-t" : ""}`} style={{ borderColor: desktopColors.rule }}>
-            <View class="min-w-0 flex-1 gap-1">
-              <Text class="text-sm font-medium text-foreground">{entry().title}</Text>
-              <Text class="text-xs text-muted-foreground">{entry().detail}</Text>
+        {(entry, index) => {
+          const detail = () => {
+            const shortcut = entry();
+            return "detail" in shortcut ? shortcut.detail : undefined;
+          };
+          return (
+            <View class={`min-w-0 flex-row flex-wrap items-center gap-x-3 gap-y-2 px-4 py-3 ${index() ? "border-t" : ""}`} style={{ borderColor: desktopColors.rule }}>
+              <View class="flex-1 gap-1" style={{ minWidth: 100 }}>
+                <Text class="text-sm font-medium text-foreground">{entry().title}</Text>
+                <If when={detail()}>{(hint) => <Text class="text-xs text-muted-foreground">{hint()}</Text>}</If>
+              </View>
+              <View class="flex-row flex-wrap items-center gap-1.5">
+                <Each of={shortcutKeyLabels(entry().chord)} key={(label) => label}>
+                  {(label) => (
+                    <View class="min-w-6 items-center rounded-sm border px-2 py-1" style={{ borderColor: desktopColors.rule, backgroundColor: desktopColors.sidebar }}>
+                      <Text class="text-xs font-medium text-foreground">{label()}</Text>
+                    </View>
+                  )}
+                </Each>
+              </View>
             </View>
-            <View class="shrink-0 rounded-sm border px-2 py-1" style={{ borderColor: desktopColors.rule, backgroundColor: desktopColors.sidebar }}>
-              <Text class="font-mono text-xs text-foreground">{keymap.label(entry().chord)}</Text>
-            </View>
-          </View>
-        )}
+          );
+        }}
       </Each>
     </Card>
   );
@@ -334,11 +362,19 @@ function SettingsPanel(props: { active: boolean; label: string; children?: JSX.E
 }
 
 export function SettingsPage(props: SettingsPageProps) {
-  const section = signal(props.initialSection);
-  const usageVisited = signal(props.initialSection === "usage");
+  const window = currentWindow();
+  const titleBar = () => window.titleBar();
+  const section = signal<SettingsSection>("general");
+  const usageVisited = signal(false);
   const configError = signal("");
   const opening = signal(false);
-  const narrowContent = signal(false);
+  const compact = signal(false);
+  const deleteTarget = signal<ArchivedProject | undefined>(undefined);
+  let cancelDeleteButton: ViewRef | undefined;
+  const deleteDescription = computed(() => {
+    const target = deleteTarget();
+    return target ? `将从 Yoke 删除「${target.project.name}」及其 ${target.chatCount} 个聊天。删除后无法恢复，磁盘上的项目文件会保留。` : "";
+  });
 
   function selectSection(next: SettingsSection) {
     batch(() => {
@@ -361,19 +397,15 @@ export function SettingsPage(props: SettingsPageProps) {
   }
 
   return (
-    <View testID="settings-page" class="min-w-0 min-h-0 flex-1" style={{ backgroundColor: desktopColors.workspace }}>
-      <View class="h-14 shrink-0 flex-row items-center gap-4 border-b px-4" style={{ backgroundColor: desktopColors.paper, borderColor: desktopColors.rule }}>
-          <Button ref={props.backButtonRef} testID="back-to-chat" icon={ArrowLeft} variant="ghost" size="sm" disabled={props.disabled} onPress={props.onBack}>
-            返回聊天
-          </Button>
-          <Text class="text-sm font-medium text-muted-foreground">设置</Text>
-      </View>
+    <View testID="settings-page" class="min-w-0 min-h-0 flex-1"
+      style={{ backgroundColor: desktopColors.workspace }} onLayout={({ bounds }) => compact.set(bounds.size.width < 730)}>
       <View class="min-h-0 min-w-0 flex-1 flex-row">
-        <SettingsNavigation compact={props.compact} selected={section()} onSelect={selectSection} />
-        <View class="min-h-0 min-w-0 flex-1" onLayout={({ bounds }) => narrowContent.set(bounds.size.width < 610)}>
-          <View class="shrink-0 border-b" style={{ borderColor: desktopColors.rule }}>
-            <View class="mx-auto w-full max-w-[760px] px-5 pt-5 pb-4">
-              <Text role="header" class="text-xl font-semibold text-foreground">{sections.find(({ id }) => id === section())?.title}</Text>
+        <SettingsNavigation compact={compact()} titleBarHeight={titleBar().height} selected={section()} onSelect={selectSection} />
+        <View class="min-h-0 min-w-0 flex-1">
+          <View class="shrink-0 justify-center border-b" desktop={{ windowDrag: titleBar().height > 0 }}
+            style={{ height: titleBar().height || 48, paddingRight: titleBar().right, borderColor: desktopColors.rule, backgroundColor: desktopColors.paper }}>
+            <View class="mx-auto w-full max-w-[760px] px-5">
+              <Text role="header" class="text-base font-semibold text-foreground">{sections.find(({ id }) => id === section())?.title}</Text>
             </View>
           </View>
           <SettingsPanel active={section() === "general"} label="通用">
@@ -381,7 +413,7 @@ export function SettingsPage(props: SettingsPageProps) {
               opening={opening()} configError={configError()} onOpenConfig={() => { void openConfig(); }} />
           </SettingsPanel>
           <SettingsPanel active={section() === "models"} label="模型设置">
-            <ProviderSettings compact={narrowContent()} disabled={props.disabled} fetchModels={props.fetchModels} onSave={props.onSaveProviders} />
+            <ProviderSettings disabled={props.disabled} fetchModels={props.fetchModels} onSave={props.onSaveProviders} />
           </SettingsPanel>
           <SettingsPanel active={section() === "shortcuts"} label="键盘快捷键">
             <ShortcutSettings />
@@ -393,10 +425,42 @@ export function SettingsPage(props: SettingsPageProps) {
           </If>
           <SettingsPanel active={section() === "archives"} label="归档项目">
             <ArchivedProjects archived={props.archived} disabled={props.disabled} error={props.error}
-              onRefresh={props.onRefresh} onRestore={props.onRestore} onDelete={props.onDelete} />
+              onRefresh={props.onRefresh} onRestore={props.onRestore} onDelete={deleteTarget.set} />
           </SettingsPanel>
         </View>
       </View>
+      <Dialog
+        open={!!deleteTarget()}
+        onOpen={() => cancelDeleteButton?.focus()}
+        onOpenChange={({ open }) => { if (!open) deleteTarget.set(undefined); }}
+      >
+        <DialogContent
+          testID="project-delete-dialog"
+          role="alertdialog"
+          accessibilityLabel="删除归档项目？"
+          accessibilityDescription={deleteDescription()}
+          animation={reduceMotion() ? "none" : "fade"}
+          closeOnBackdropPress={false}
+          width={400}
+        >
+          <DialogTitle>删除归档项目？</DialogTitle>
+          <Text testID="project-delete-details" class="text-sm leading-6 text-muted-foreground">{deleteDescription()}</Text>
+          <DialogFooter>
+            <Button ref={(node) => { cancelDeleteButton = node; }} testID="cancel-delete-project" onPress={() => deleteTarget.set(undefined)}>
+              取消
+            </Button>
+            <Button testID="confirm-delete-project" variant="destructive" disabled={props.disabled} onPress={() => {
+              const target = deleteTarget();
+              if (target && !props.disabled) {
+                props.onDelete(target);
+                deleteTarget.set(undefined);
+              }
+            }}>
+              删除项目
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </View>
   );
 }

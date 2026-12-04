@@ -1,5 +1,6 @@
-import { cleanup, computed, effect, signal, Text, View, Scroll } from "nsh";
+import { cleanup, Clipboard, computed, effect, signal, Text, View, Scroll } from "nsh";
 import { DiffView } from "nsh/base";
+import { Menu } from "nsh/desktop";
 import type { Conversation } from "yoke/native";
 
 import { colors } from "./shadcn/theme";
@@ -81,6 +82,13 @@ function ChangeGroup(props: {
                 tooltip={item().path}
                 style={{ height: separator() < 0 ? 30 : 39, borderWidth: 0, paddingHorizontal: 9, backgroundColor: selected() ? desktopColors.selected : "transparent" }}
                 onPress={() => props.onSelect({ group: props.group, path: item().path })}
+                onContextMenu={({ pagePosition }) => {
+                  const { path } = item();
+                  void Menu.popup([
+                    { label: "查看差异", onSelect: () => props.onSelect({ group: props.group, path }) },
+                    { label: "复制路径", onSelect: () => { void Clipboard.writeText(path); } },
+                  ], pagePosition);
+                }}
               >
                 <Icon icon={File} size={14} tint={desktopColors.quiet} />
                 <View class="min-w-0 flex-1">

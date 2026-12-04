@@ -9,15 +9,20 @@ use std::{
 };
 
 use nsh_core::prelude::JsObject;
-use reqwest::{Client, StatusCode};
-use rig_core::catalog::Catalog;
+use reqwest::{Client, RequestBuilder, StatusCode};
+use rig_core::{
+    catalog::{Catalog, ReasoningSupport},
+    completion::Effort,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{sync::Mutex, time::timeout};
 use url::Url;
 
-use crate::config::{ModelOption, config_path, load_model_listing_config, parse_provider_base_url};
+use crate::config::{
+    ModelOption, ProviderApi, config_path, load_model_listing_config, parse_provider_base_url,
+};
 
 const MAX_AGE: Duration = Duration::from_secs(5 * 60);
 const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -32,8 +37,12 @@ pub struct ModelDiscovery {
     pub warning: Option<String>,
 }
 
-fn cache_file(directory: &Path, endpoint: &Url, api_key: &str) -> PathBuf {
+fn cache_file(directory: &Path, endpoint: &Url, api_key: &str, api: ProviderApi) -> PathBuf {
     let mut identity = Sha256::new();
+    if api != ProviderApi::Responses {
+        identity.update(api.as_str());
+        identity.update([0]);
+    }
     identity.update(endpoint.as_str().trim_end_matches('/'));
     identity.update([0]);
     identity.update(api_key);
@@ -42,6 +51,8 @@ fn cache_file(directory: &Path, endpoint: &Url, api_key: &str) -> PathBuf {
 
 #[derive(Deserialize, Serialize)]
 struct SavedListing {
+    #[serde(default)]
+    response: Option<Value>,
     client_version: String,
     fetched_at: SystemTime,
     models: Vec<String>,
@@ -54,7 +65,7 @@ impl SavedListing {
     }
 
     fn fresh(&self) -> bool {
-        self.fetched_at.elapsed().is_ok_and(|age| age < MAX_AGE)
+        self.response.is_some() && self.fetched_at.elapsed().is_ok_and(|age| age < MAX_AGE)
     }
 
     fn write(&self, path: &Path) -> io::Result<()> {
@@ -66,6 +77,11 @@ impl SavedListing {
         temporary.persist(path)?;
         Ok(())
     }
+}
+
+struct ParsedListing {
+    response: Value,
+    models: Vec<String>,
 }
 
 type Refresh = Mutex<Option<(Instant, CachedListing)>>;
@@ -86,7 +102,7 @@ impl ListingCache {
         &self,
         path: &Path,
         refresh: bool,
-        load: impl Future<Output = Result<Vec<String>, ListingError>>,
+        load: impl Future<Output = Result<ParsedListing, ListingError>>,
     ) -> CachedListing {
         let requested_at = Instant::now();
         let entry = {
@@ -115,11 +131,12 @@ impl ListingCache {
             };
         }
         let cached = match load.await {
-            Ok(models) => {
+            Ok(listing) => {
                 let saved = SavedListing {
+                    response: Some(listing.response),
                     client_version: CLIENT_VERSION.into(),
                     fetched_at: SystemTime::now(),
-                    models,
+                    models: listing.models,
                 };
                 let _ = saved.write(path);
                 CachedListing {
@@ -146,9 +163,10 @@ impl ListingCache {
 
 pub(super) async fn fetch(provider: Option<String>, refresh: bool) -> ModelDiscovery {
     let result = load_model_listing_config(provider).map(|(route, provider)| {
-        listing_endpoint(&route.base_url).map(|endpoint| (route.api_key, provider, endpoint))
+        listing_endpoint(&route.base_url)
+            .map(|endpoint| (route.api_key, provider, endpoint, route.api))
     });
-    let (api_key, provider, endpoint) = match result {
+    let (api_key, provider, endpoint, api) = match result {
         Ok(Ok(route)) => route,
         Ok(Err(warning)) => {
             return ModelDiscovery {
@@ -163,24 +181,7 @@ pub(super) async fn fetch(provider: Option<String>, refresh: bool) -> ModelDisco
             };
         }
     };
-    let cached = if let Some(config) = config_path() {
-        let directory = config.with_file_name("cache").join("models");
-        let path = cache_file(&directory, &endpoint, &api_key);
-        MODEL_CACHE
-            .load(&path, refresh, fetch_listing(&endpoint, &api_key))
-            .await
-    } else {
-        match fetch_listing(&endpoint, &api_key).await {
-            Ok(models) => CachedListing {
-                models,
-                warning: None,
-            },
-            Err(error) => CachedListing {
-                models: Vec::new(),
-                warning: Some(error.message()),
-            },
-        }
-    };
+    let cached = cached_listing(&endpoint, &api_key, api, refresh).await;
     ModelDiscovery {
         models: cached
             .models
@@ -188,6 +189,32 @@ pub(super) async fn fetch(provider: Option<String>, refresh: bool) -> ModelDisco
             .filter_map(|id| ModelOption::new(id, provider.as_deref()))
             .collect(),
         warning: cached.warning,
+    }
+}
+
+async fn cached_listing(
+    endpoint: &Url,
+    api_key: &str,
+    api: ProviderApi,
+    refresh: bool,
+) -> CachedListing {
+    if let Some(config) = config_path() {
+        let directory = config.with_file_name("cache").join("models");
+        let path = cache_file(&directory, endpoint, api_key, api);
+        MODEL_CACHE
+            .load(&path, refresh, fetch_listing(endpoint, api_key, api))
+            .await
+    } else {
+        match fetch_listing(endpoint, api_key, api).await {
+            Ok(listing) => CachedListing {
+                models: listing.models,
+                warning: None,
+            },
+            Err(error) => CachedListing {
+                models: Vec::new(),
+                warning: Some(error.message()),
+            },
+        }
     }
 }
 
@@ -261,16 +288,82 @@ impl ListingError {
     }
 }
 
-pub(super) async fn fetch_ids(endpoint: &Url, api_key: &str) -> Result<Vec<String>, String> {
-    fetch_listing(endpoint, api_key)
-        .await
-        .map_err(ListingError::message)
+pub(super) async fn fetch_ids(
+    endpoint: &Url,
+    api_key: &str,
+    api: ProviderApi,
+) -> Result<Vec<String>, String> {
+    let cached = cached_listing(endpoint, api_key, api, true).await;
+    match cached.warning {
+        Some(warning) => Err(warning),
+        None => Ok(cached.models),
+    }
 }
 
-async fn fetch_listing(endpoint: &Url, api_key: &str) -> Result<Vec<String>, ListingError> {
+fn listing_request(
+    client: &Client,
+    endpoint: &Url,
+    api_key: &str,
+    api: ProviderApi,
+) -> RequestBuilder {
+    let base = endpoint.as_str().trim_end_matches('/');
+    if let Some(root) = opencode_models_root(endpoint) {
+        return client
+            .get(format!("https://opencode.ai{root}/v1/models"))
+            .bearer_auth(api_key);
+    }
+    match api {
+        ProviderApi::Responses | ProviderApi::ChatCompletions => {
+            let path = if endpoint.path() == "/" {
+                "/v1/models"
+            } else {
+                "/models"
+            };
+            client.get(format!("{base}{path}")).bearer_auth(api_key)
+        }
+        ProviderApi::AnthropicMessages => {
+            let root = base
+                .strip_suffix("/v1/messages")
+                .or_else(|| base.strip_suffix("/v1"))
+                .unwrap_or(base);
+            client
+                .get(format!("{root}/v1/models?limit=1000"))
+                .header("x-api-key", api_key)
+                .header("anthropic-version", "2023-06-01")
+        }
+        ProviderApi::Gemini => {
+            let root = base.strip_suffix("/v1beta").unwrap_or(base);
+            client
+                .get(format!("{root}/v1beta/models?pageSize=1000"))
+                .header("x-goog-api-key", api_key)
+        }
+    }
+}
+
+fn opencode_models_root(endpoint: &Url) -> Option<&str> {
+    if endpoint.scheme() != "https"
+        || endpoint.host_str() != Some("opencode.ai")
+        || endpoint.port().is_some()
+    {
+        return None;
+    }
+    let path = endpoint.path().trim_end_matches('/');
+    let root = path
+        .strip_suffix("/openai/v1")
+        .or_else(|| path.strip_suffix("/anthropic"))
+        .or_else(|| path.strip_suffix("/google/v1beta"))
+        .or_else(|| path.strip_suffix("/google"))
+        .unwrap_or(path);
+    matches!(root, "/inference" | "/inference/go").then_some(root)
+}
+
+async fn fetch_listing(
+    endpoint: &Url,
+    api_key: &str,
+    api: ProviderApi,
+) -> Result<ParsedListing, ListingError> {
     timeout(DEADLINE, async {
         let base_url = endpoint.as_str().trim_end_matches('/');
-        let bare_root = endpoint.path() == "/";
         let client = Client::builder()
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let same_origin = attempt
@@ -285,14 +378,19 @@ async fn fetch_listing(endpoint: &Url, api_key: &str) -> Result<Vec<String>, Lis
             }))
             .build()
             .map_err(|_| ListingError::unavailable("无法获取模型列表。"))?;
-        let request = |url| client.get(url).bearer_auth(api_key).send();
         let connection_error = |_| ListingError::unavailable("无法连接模型服务。");
-        let path = if bare_root { "/v1/models" } else { "/models" };
-        let mut response = request(format!("{base_url}{path}"))
+        let mut response = listing_request(&client, endpoint, api_key, api)
+            .send()
             .await
             .map_err(connection_error)?;
-        if bare_root && response.status() == StatusCode::NOT_FOUND {
-            response = request(format!("{base_url}/models"))
+        if matches!(api, ProviderApi::Responses | ProviderApi::ChatCompletions)
+            && endpoint.path() == "/"
+            && response.status() == StatusCode::NOT_FOUND
+        {
+            response = client
+                .get(format!("{base_url}/models"))
+                .bearer_auth(api_key)
+                .send()
                 .await
                 .map_err(connection_error)?;
         }
@@ -306,15 +404,52 @@ async fn fetch_listing(endpoint: &Url, api_key: &str) -> Result<Vec<String>, Lis
             .text()
             .await
             .map_err(|_| ListingError::unavailable("无法获取模型列表。"))?;
-        parse_ids(&body).map_err(|_| ListingError::unavailable("模型服务返回的列表格式无效。"))
+        let invalid = |_| ListingError::unavailable("模型服务返回的列表格式无效。");
+        let response: Value = serde_json::from_str(&body).map_err(invalid)?;
+        let models = match api {
+            ProviderApi::Gemini if opencode_models_root(endpoint).is_none() => {
+                parse_gemini_ids(&response)
+            }
+            _ => parse_ids(&response),
+        }
+        .map_err(invalid)?;
+        Ok(ParsedListing { response, models })
     })
     .await
     .map_err(|_| ListingError::unavailable("获取模型列表超时。"))?
 }
 
-fn parse_ids(body: &str) -> serde_json::Result<Vec<String>> {
-    let listing: ModelList = serde_json::from_str(body)?;
+fn parse_ids(body: &Value) -> serde_json::Result<Vec<String>> {
+    let listing = ModelList::deserialize(body)?;
     Ok(discovered_ids(listing.data.unwrap_or_default()))
+}
+
+fn parse_gemini_ids(body: &Value) -> serde_json::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct GoogleModelList {
+        models: Option<Vec<GoogleModel>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct GoogleModel {
+        name: String,
+        supported_generation_methods: Option<Vec<String>>,
+    }
+    let listing = GoogleModelList::deserialize(body)?;
+    let models = listing.models.unwrap_or_default();
+    let mut seen = HashSet::new();
+    Ok(models
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.name.trim().strip_prefix("models/")?;
+            let supports_chat = entry
+                .supported_generation_methods
+                .as_ref()
+                .is_none_or(|methods| methods.iter().any(|method| method == "generateContent"));
+            (!name.is_empty() && supports_chat && !is_specialized_model(name) && seen.insert(name))
+                .then(|| name.to_owned())
+        })
+        .collect())
 }
 
 fn discovered_ids(models: Vec<ListedModel>) -> Vec<String> {
@@ -327,6 +462,100 @@ fn discovered_ids(models: Vec<ListedModel>) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+pub(crate) fn cached_reasoning(
+    endpoint: &Url,
+    api_key: &str,
+    api: ProviderApi,
+    model: &str,
+) -> Option<ReasoningSupport> {
+    let directory = config_path()?.with_file_name("cache").join("models");
+    let path = cache_file(&directory, endpoint, api_key, api);
+    let saved = SavedListing::read(&path)?;
+    let openrouter = endpoint.scheme() == "https"
+        && endpoint.host_str() == Some("openrouter.ai")
+        && endpoint.port().is_none()
+        && matches!(endpoint.path().trim_end_matches('/'), "/api" | "/api/v1");
+    listed_reasoning(saved.response.as_ref()?, model, openrouter)
+}
+
+fn listed_reasoning(response: &Value, model: &str, openrouter: bool) -> Option<ReasoningSupport> {
+    let entry = response
+        .get("data")?
+        .as_array()?
+        .iter()
+        .find(|entry| entry.get("id").and_then(Value::as_str).map(str::trim) == Some(model))?;
+    if openrouter
+        || entry.get("reasoning").is_some_and(|reasoning| {
+            reasoning.get("supported_efforts").is_some()
+                || reasoning.get("default_effort").is_some()
+        })
+    {
+        return Some(openrouter_reasoning(entry.get("reasoning")));
+    }
+    let effort = entry.get("effort")?;
+    let default = effort
+        .get("default_level")
+        .and_then(|v| Effort::deserialize(v).ok());
+    let Some(values) = effort.get("supported_levels").and_then(Value::as_array) else {
+        return default.map(|level| ReasoningSupport::Unknown {
+            default: Some(level),
+        });
+    };
+    let mut levels = Vec::new();
+    for value in values {
+        if let Ok(level) = Effort::deserialize(value)
+            && !levels.contains(&level)
+        {
+            levels.push(level);
+        }
+    }
+    let default = default.filter(|level| levels.contains(level));
+    Some(ReasoningSupport::Listed {
+        levels,
+        default,
+        budget: None,
+        can_disable: values
+            .iter()
+            .any(|level| matches!(level.as_str(), Some("off" | "none"))),
+    })
+}
+
+fn openrouter_reasoning(metadata: Option<&Value>) -> ReasoningSupport {
+    let Some(reasoning) = metadata.and_then(Value::as_object) else {
+        return ReasoningSupport::None;
+    };
+    let default = reasoning
+        .get("default_effort")
+        .and_then(|v| Effort::deserialize(v).ok())
+        .filter(|_| reasoning.get("default_enabled").and_then(Value::as_bool) != Some(false));
+    // OpenRouter uses null for all efforts and omits the field for models without a selector.
+    let values = match reasoning.get("supported_efforts") {
+        Some(Value::Array(values)) => Some(values),
+        Some(Value::Null) => None,
+        _ => return ReasoningSupport::Unknown { default },
+    };
+    let levels: Vec<_> = [
+        Effort::Minimal,
+        Effort::Low,
+        Effort::Medium,
+        Effort::High,
+        Effort::XHigh,
+        Effort::Max,
+    ]
+    .into_iter()
+    .filter(|level| {
+        values.is_none_or(|v| v.iter().any(|item| item.as_str() == Some(level.as_str())))
+    })
+    .collect();
+    ReasoningSupport::Listed {
+        default: default.filter(|level| levels.contains(level)),
+        levels,
+        budget: None,
+        can_disable: reasoning.get("mandatory").and_then(Value::as_bool) != Some(true)
+            && values.is_none_or(|v| v.iter().any(|item| item.as_str() == Some("none"))),
+    }
 }
 
 fn specialized_kind(kind: &str) -> bool {
@@ -417,6 +646,57 @@ fn listing_error(status: StatusCode) -> ListingError {
 mod tests {
     use super::*;
 
+    fn test_listing(id: &str) -> ParsedListing {
+        let response = serde_json::json!({
+            "object": "list", "vendor_metadata": {"revision": 7},
+            "data": [
+                {"id": id, "effort": {"supported_levels": ["low", "high"], "default_level": "high"}, "other": [1, 2]},
+                {"id": "hidden", "output_modalities": ["image"], "vendor_info": true}
+            ]
+        });
+        ParsedListing {
+            models: parse_ids(&response).unwrap(),
+            response,
+        }
+    }
+
+    #[test]
+    fn openrouter_efforts_follow_the_model_listing() {
+        use Effort::*;
+        let body = serde_json::json!({"data": [
+            {"id": "deepseek/deepseek-v4.1-flash", "reasoning": {
+                "mandatory": false, "default_enabled": true, "supported_efforts": ["max", "high", "low", "none"],
+                "default_effort": "high"
+            }},
+            {"id": "all", "reasoning": {"mandatory": true, "supported_efforts": null}},
+            {"id": "only-reasoning", "reasoning": {"mandatory": true}},
+            {"id": "default-off", "reasoning": {"default_enabled": false, "default_effort": "high", "supported_efforts": ["high", "none"]}},
+            {"id": "inconsistent", "reasoning": {"default_effort": "high", "supported_efforts": ["medium"]}},
+            {"id": "plain"}
+        ]});
+        let lookup = |id| listed_reasoning(&body, id, true).unwrap();
+        let flash = lookup("deepseek/deepseek-v4.1-flash");
+        assert_eq!(flash.levels(), Some([Low, High, Max].as_slice()));
+        assert_eq!(flash.default_effort(), Some(High));
+        assert_eq!(flash.can_disable(), Some(true));
+        let all = lookup("all");
+        assert_eq!(
+            all.levels(),
+            Some([Minimal, Low, Medium, High, XHigh, Max].as_slice())
+        );
+        assert_eq!(all.default_effort(), None);
+        assert_eq!(all.can_disable(), Some(false));
+        assert!(matches!(
+            lookup("only-reasoning"),
+            ReasoningSupport::Unknown { default: None }
+        ));
+        assert_eq!(lookup("default-off").default_effort(), None);
+        assert_eq!(lookup("inconsistent").default_effort(), None);
+        assert_eq!(lookup("plain"), ReasoningSupport::None);
+        assert!(listed_reasoning(&body, "missing", true).is_none());
+        assert!(listed_reasoning(&body, "plain", false).is_none());
+    }
+
     #[test]
     fn discovery_keeps_conversation_models_in_listing_order() {
         assert_eq!(
@@ -487,11 +767,29 @@ mod tests {
         ]}"#;
 
         assert_eq!(
-            parse_ids(body).unwrap(),
+            parse_ids(&serde_json::from_str(body).unwrap()).unwrap(),
             ["custom-d", "custom-f", "custom-g", "custom-vision"],
         );
-        assert!(parse_ids(r#"{"data":[{"id":null}]}"#).is_err());
-        assert!(parse_ids(r#"{"data":null}"#).unwrap().is_empty());
+        assert!(parse_ids(&serde_json::json!({"data":[{"id":null}]})).is_err());
+        assert!(
+            parse_ids(&serde_json::json!({"data":null}))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn gemini_listing_keeps_generate_content_models_as_bare_ids() {
+        let body = r#"{"models":[
+            {"name":"models/gemini-fixture","supportedGenerationMethods":["generateContent","countTokens"]},
+            {"name":"models/fixture-embedding","supportedGenerationMethods":["embedContent"]},
+            {"name":"models/gemini-fixture"},
+            {"name":"tunedModels/other"}
+        ]}"#;
+        assert_eq!(
+            parse_gemini_ids(&serde_json::from_str(body).unwrap()).unwrap(),
+            ["gemini-fixture"]
+        );
     }
 
     #[test]
@@ -503,14 +801,37 @@ mod tests {
                 let cache = ListingCache::default();
                 let directory = tempfile::tempdir().unwrap();
                 let endpoint = Url::parse("https://example.test/v1").unwrap();
-                let first = cache_file(directory.path(), &endpoint, "fixture-a");
-                let second = cache_file(directory.path(), &endpoint, "fixture-b");
+                let first = cache_file(
+                    directory.path(),
+                    &endpoint,
+                    "fixture-a",
+                    ProviderApi::Responses,
+                );
+                let second = cache_file(
+                    directory.path(),
+                    &endpoint,
+                    "fixture-b",
+                    ProviderApi::Responses,
+                );
 
+                let old_format = serde_json::json!({
+                    "client_version": CLIENT_VERSION, "fetched_at": SystemTime::now(), "models": ["old-id"]
+                });
+                fs::write(&first, serde_json::to_vec(&old_format).unwrap()).unwrap();
+                assert!(!SavedListing::read(&first).unwrap().fresh());
                 let loaded = cache
-                    .load(&first, false, async { Ok(vec!["available".into()]) })
+                    .load(&first, false, async { Ok(test_listing("available")) })
                     .await;
                 assert_eq!(loaded.models, ["available"]);
                 assert!(loaded.warning.is_none());
+                let saved = SavedListing::read(&first).unwrap().response.unwrap();
+                assert_eq!(saved, test_listing("available").response);
+                let support = listed_reasoning(&saved, "available", false).unwrap();
+                assert_eq!(support.default_effort(), Some(Effort::High));
+                assert_eq!(
+                    support.named("low").unwrap().reasoning,
+                    Some(Effort::Low.into())
+                );
 
                 let cache = ListingCache::default();
                 let cached = cache
@@ -531,7 +852,7 @@ mod tests {
                 assert!(!SavedListing::read(&first).unwrap().fresh());
 
                 let refreshed = cache
-                    .load(&first, false, async { Ok(vec!["updated".into()]) })
+                    .load(&first, false, async { Ok(test_listing("updated")) })
                     .await;
                 assert_eq!(refreshed.models, ["updated"]);
 

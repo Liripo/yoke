@@ -2,7 +2,7 @@ pub(crate) mod approvals;
 mod attachments;
 mod file_picker;
 mod git;
-mod model_cache;
+pub(crate) mod model_cache;
 mod prompt_history;
 mod sessions;
 pub(crate) mod turn_input;
@@ -26,15 +26,16 @@ use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+pub use crate::agent::ContextUsage;
 use crate::agent::{
-    Agent, Attachment, ReasoningEffort, ToolActivity, ToolStage, TraceItem, TraceKind,
-    TurnObserver, TurnUpdate,
+    Agent, AgentModel, Attachment, ModelReasoning, ToolActivity, ToolStage, TraceItem, TraceKind,
+    TurnMetrics, TurnObserver, TurnUpdate,
 };
 use crate::config::{
     ModelCatalog, ProviderSettings, TerminalProject, config_path, config_revision,
     load_agent_config, load_draft_model_listing_config, load_model_catalog, load_provider_config,
-    load_provider_settings, load_top_level_config, save_default_model, save_project_trust,
-    save_provider, terminal_project,
+    load_provider_settings, load_top_level_config, remove_provider, save_default_model,
+    save_project_trust, save_provider, terminal_project,
 };
 use crate::permissions::InteractivePermissions;
 use crate::skills::{self, SkillSummary};
@@ -65,7 +66,7 @@ struct Settings {
     model: Option<String>,
     provider: Option<String>,
     permissions: InteractivePermissions,
-    reasoning: Option<ReasoningEffort>,
+    reasoning: Option<String>,
     config_revision: u64,
 }
 
@@ -112,14 +113,6 @@ pub struct AttachmentFile {
     pub name: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize, JsObject)]
-pub struct ContextUsage {
-    pub used_tokens: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[prop(skip_none)]
-    pub window_tokens: Option<u64>,
-}
-
 struct InferredReply {
     text: String,
     reasoning: Option<String>,
@@ -127,6 +120,7 @@ struct InferredReply {
     tools: Vec<ToolActivity>,
     context: Option<ContextUsage>,
     usage: Option<TurnUsage>,
+    metrics: Option<TurnMetrics>,
     follow_ups: Vec<String>,
 }
 
@@ -148,6 +142,12 @@ pub struct TurnResult {
     pub context: Option<ContextUsage>,
     #[prop(skip_none)]
     pub usage: Option<TurnUsage>,
+    /// Metrics recorded for this completed turn's model and tool calls.
+    #[prop(skip_none)]
+    pub metrics: Option<TurnMetrics>,
+    /// The wall-clock completion time as Unix milliseconds.
+    #[prop(skip_none)]
+    pub completed_at_ms: Option<u64>,
 }
 
 enum Request {
@@ -265,7 +265,7 @@ impl Conversation {
         path: Option<String>,
     ) -> Result<WorkspaceFileList, String> {
         let task = this.with(|conversation| {
-            let directory = conversation.workspace_directory.clone()?;
+            let directory = conversation.files_directory()?;
             let runtime = conversation.runtime.as_ref().expect("live conversation");
             Ok::<_, String>(runtime.spawn_blocking(move || {
                 workspace_files::list(&directory, path.as_deref().unwrap_or_default())
@@ -282,7 +282,7 @@ impl Conversation {
         path: String,
     ) -> Result<WorkspaceFilePreview, String> {
         let task = this.with(|conversation| {
-            let directory = conversation.workspace_directory.clone()?;
+            let directory = conversation.files_directory()?;
             let runtime = conversation.runtime.as_ref().expect("live conversation");
             Ok::<_, String>(
                 runtime.spawn_blocking(move || workspace_files::preview(&directory, &path)),
@@ -515,6 +515,23 @@ impl Conversation {
         Ok(catalog)
     }
 
+    /// Return the reasoning overrides and documented default for a model on this route.
+    pub fn model_reasoning(model: String, provider: Option<String>) -> ModelReasoning {
+        if model.is_empty() {
+            return ModelReasoning::default();
+        }
+        let route = crate::config::load_model_listing_config(provider.clone())
+            .map(|(route, _)| (route.api, route.base_url, route.api_key))
+            .or_else(|_| {
+                crate::config::model_route(provider.as_deref())
+                    .map(|(api, url)| (api, url, String::new()))
+            });
+        route
+            .and_then(|(api, url, key)| AgentModel::for_endpoint(api, url, key, model, None, None))
+            .map(|model| model.reasoning_options())
+            .unwrap_or_default()
+    }
+
     /// Load the provider settings exposed to the settings screen.
     pub fn provider_settings() -> Result<ProviderSettings, String> {
         load_provider_settings().map_err(|err| format!("{err:#}"))
@@ -529,7 +546,13 @@ impl Conversation {
         api_key: Option<String>,
         create: bool,
         make_default: Option<bool>,
+        api: Option<String>,
     ) -> Result<ProviderSettings, String> {
+        let api = api
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error: anyhow::Error| error.to_string())?;
         save_provider(
             &name,
             &base_url,
@@ -538,8 +561,14 @@ impl Conversation {
             api_key.as_deref(),
             create,
             make_default.unwrap_or(false),
+            api,
         )
         .map_err(|err| format!("{err:#}"))
+    }
+
+    /// Remove a saved provider and clear the default provider selection if it points to it.
+    pub fn remove_provider(name: String) -> Result<ProviderSettings, String> {
+        remove_provider(&name).map_err(|err| format!("{err:#}"))
     }
 
     /// Set the default model and its provider for future conversations.
@@ -553,7 +582,14 @@ impl Conversation {
         base_url: String,
         api_key: Option<String>,
         saved_provider: Option<String>,
+        api: Option<String>,
     ) -> Result<Vec<String>, String> {
+        let api = api
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .map_err(|error: anyhow::Error| error.to_string())?
+            .unwrap_or_default();
         let task = this.with(|conversation| {
             let runtime = conversation.runtime.as_ref().expect("live conversation");
             runtime.spawn(async move {
@@ -563,7 +599,7 @@ impl Conversation {
                     saved_provider.as_deref(),
                 )
                 .map_err(|error| format!("{error:#}"))?;
-                model_cache::fetch_ids(&endpoint, &key).await
+                model_cache::fetch_ids(&endpoint, &key, api).await
             })
         });
         task.await.map_err(|_| "无法获取模型列表。".to_owned())?
@@ -703,13 +739,6 @@ impl Conversation {
         if prompt.trim().is_empty() {
             return Err("请输入消息。".into());
         }
-        let reasoning = match reasoning.as_deref() {
-            None => None,
-            Some("low") => Some(ReasoningEffort::Low),
-            Some("medium") => Some(ReasoningEffort::Medium),
-            Some("high") => Some(ReasoningEffort::High),
-            _ => return Err("思考深度必须为 low、medium 或 high。".into()),
-        };
         let settings = Settings {
             model: (!model.is_empty()).then_some(model),
             provider,
@@ -782,6 +811,16 @@ impl Conversation {
 }
 
 impl Conversation {
+    fn files_directory(&self) -> Result<Arc<cap_std::fs::Dir>, String> {
+        if self.independent {
+            workspace_files::open_independent_root(&self.directory)
+                .map(Arc::new)
+                .map_err(|error| format!("无法浏览聊天目录。{error}"))
+        } else {
+            self.workspace_directory.clone()
+        }
+    }
+
     fn picker_directory(&self) -> PathBuf {
         if self.directory.is_dir() {
             self.directory.clone()
@@ -871,11 +910,13 @@ impl Session {
                     Some("") => load_top_level_config(model, cwd.to_owned())?,
                     _ => load_provider_config(settings.provider.clone(), model, cwd.to_owned())?.0,
                 };
+                let provider_session_key = self.transcript.provider_session_key();
                 let agent = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Ok(None),
                     agent = Agent::start_interactive(
-                        config, settings.permissions, settings.reasoning, &id, approvals.clone(),
+                        config, settings.permissions, settings.reasoning.as_deref(), &id, provider_session_key,
+                        approvals.clone(),
                     ) => {
                         agent.context("start yoke agent")?
                     }
@@ -905,10 +946,8 @@ impl Session {
             tools: outcome.tools,
             follow_ups: outcome.follow_ups,
             usage: outcome.usage.map(TurnUsage::from),
-            context: outcome.context_tokens.map(|used_tokens| ContextUsage {
-                used_tokens,
-                window_tokens: outcome.context_window,
-            }),
+            metrics: outcome.metrics,
+            context: outcome.context,
         }))
     }
 
@@ -1016,6 +1055,7 @@ impl Session {
                         trace: trace.clone(),
                         context: None,
                         usage: None,
+                        metrics: None,
                         completed_at_ms: None,
                     },
                 );
@@ -1037,12 +1077,17 @@ impl Session {
             tools,
             context,
             usage,
+            metrics,
             follow_ups,
         } = inferred;
         self.history.push(("user".into(), expanded));
         self.history
             .extend(follow_ups.into_iter().map(|text| ("user".into(), text)));
         self.history.push(("assistant".into(), reply.clone()));
+        let completed_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
         let (session_id, warning) = self.record_exchange(
             &store,
             Exchange {
@@ -1053,10 +1098,8 @@ impl Session {
                 trace: trace.clone(),
                 context,
                 usage,
-                completed_at_ms: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .ok()
-                    .and_then(|duration| u64::try_from(duration.as_millis()).ok()),
+                metrics,
+                completed_at_ms,
             },
         );
         Ok(TurnResult {
@@ -1069,6 +1112,8 @@ impl Session {
             session_id,
             context,
             usage,
+            metrics,
+            completed_at_ms,
         })
     }
 

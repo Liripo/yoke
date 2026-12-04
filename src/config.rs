@@ -16,7 +16,7 @@ use crate::agent::AgentConfig;
 use crate::permissions::CommandRule;
 
 pub(crate) use editor::{
-    ProviderSettings, config_revision, load_provider_settings, save_command_rule,
+    ProviderSettings, config_revision, load_provider_settings, remove_provider, save_command_rule,
     save_default_model, save_project_trust, save_provider, save_skill_enabled,
 };
 
@@ -41,8 +41,12 @@ struct FileConfig {
     model: Option<String>,
     #[serde(default)]
     models: Vec<String>,
+    #[serde(default)]
+    context_windows: BTreeMap<String, u64>,
     base_url: Option<String>,
     api_key: Option<String>,
+    #[serde(default)]
+    api: ProviderApi,
     provider: Option<String>,
     #[serde(default)]
     providers: BTreeMap<String, ProviderConfig>,
@@ -160,9 +164,58 @@ struct ProviderConfig {
     #[serde(default)]
     models: Vec<String>,
     #[serde(default)]
+    context_windows: BTreeMap<String, u64>,
+    #[serde(default)]
     base_url: String,
     api_key: Option<String>,
     api_key_env: Option<String>,
+    #[serde(default)]
+    api: ProviderApi,
+}
+
+/// The inference and model-listing protocol used by an endpoint.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderApi {
+    /// OpenAI Responses.
+    #[default]
+    #[serde(rename = "openai-responses")]
+    Responses,
+    /// OpenAI Chat Completions.
+    #[serde(rename = "openai-completions")]
+    ChatCompletions,
+    /// Anthropic Messages.
+    AnthropicMessages,
+    /// Gemini GenerateContent.
+    #[serde(rename = "google-generative-ai")]
+    Gemini,
+}
+
+impl ProviderApi {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Responses => "openai-responses",
+            Self::ChatCompletions => "openai-completions",
+            Self::AnthropicMessages => "anthropic-messages",
+            Self::Gemini => "google-generative-ai",
+        }
+    }
+}
+
+impl std::str::FromStr for ProviderApi {
+    type Err = anyhow::Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        [
+            Self::Responses,
+            Self::ChatCompletions,
+            Self::AnthropicMessages,
+            Self::Gemini,
+        ]
+        .into_iter()
+        .find(|api| api.as_str() == value)
+        .context("请选择支持的 API 协议。")
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, JsObject)]
@@ -195,6 +248,7 @@ pub struct ModelCatalog {
 pub(crate) struct ProviderEndpoint {
     pub base_url: String,
     pub api_key: String,
+    pub api: ProviderApi,
 }
 
 impl ProviderEndpoint {
@@ -270,6 +324,21 @@ impl FileConfig {
     }
 }
 
+/// Resolve model metadata without reading credentials or contacting the service.
+pub(crate) fn model_route(provider_override: Option<&str>) -> Result<(ProviderApi, String)> {
+    let file = read_config()?;
+    match provider_override
+        .or(file.provider.as_deref())
+        .filter(|name| !name.is_empty())
+    {
+        Some(name) => {
+            let provider = file.provider(name)?;
+            Ok((provider.api, provider.base_url.clone()))
+        }
+        None => Ok((file.api, file.top_level_base_url()?)),
+    }
+}
+
 pub(crate) fn load_model_listing_config(
     provider_override: Option<String>,
 ) -> Result<(ProviderEndpoint, Option<String>)> {
@@ -280,7 +349,7 @@ pub(crate) fn load_model_listing_config(
         None => file.provider.clone(),
     };
     let endpoint = match provider.as_deref() {
-        Some(name) => file.provider(name)?.endpoint(name)?,
+        Some(name) => file.provider(name)?.endpoint()?,
         None => file.top_level_endpoint()?,
     };
     Ok((endpoint.validate()?, provider))
@@ -309,12 +378,11 @@ pub fn load_model_catalog() -> Result<ModelCatalog> {
 }
 
 impl ProviderConfig {
-    fn endpoint(&self, name: &str) -> Result<ProviderEndpoint> {
+    fn endpoint(&self) -> Result<ProviderEndpoint> {
         Ok(ProviderEndpoint {
-            api_key: self
-                .resolve_api_key()
-                .with_context(|| format!("configure credentials for provider {name:?}"))?,
+            api_key: self.resolve_api_key()?,
             base_url: self.base_url.clone(),
+            api: self.api,
         })
     }
 
@@ -337,7 +405,10 @@ impl ProviderConfig {
                 );
                 read_api_key_env(name, "api_key_env")
             }
-            _ => anyhow::bail!("set exactly one of api_key or api_key_env"),
+            (None, None) => anyhow::bail!("尚未配置 API 密钥。请在设置的「模型设置」中填写密钥。"),
+            (Some(_), Some(_)) => {
+                anyhow::bail!("配置同时设置了 api_key 和 api_key_env，请保留其中一项。")
+            }
         }
     }
 }
@@ -370,37 +441,50 @@ fn resolve_agent_config(
     model_override: Option<String>,
     work_dir: PathBuf,
 ) -> Result<AgentConfig> {
-    let (model, endpoint) = if let Some(name) = provider_name {
+    let (model, endpoint, windows) = if let Some(name) = provider_name {
         let provider = file.provider(name)?;
-        let endpoint = provider.endpoint(name)?;
+        let endpoint = provider
+            .endpoint()
+            .with_context(|| format!("服务商 {name:?} 的凭据配置有误"))?;
         let model = model_override
             .or_else(|| provider.model.clone())
             .with_context(|| format!("pass --model <MODEL> or set model for provider {name:?}"))?;
-        (model, endpoint)
+        (model, endpoint, &provider.context_windows)
     } else {
         let model = match model_override {
             Some(model) => Some(model),
             None => read_env("OPENAI_MODEL")?.or_else(|| file.model.clone()),
         }
         .context("pass --model <MODEL>, set OPENAI_MODEL, or set model in ~/.yoke/config.toml")?;
-        (model, file.top_level_endpoint()?)
+        (model, file.top_level_endpoint()?, &file.context_windows)
     };
     ensure!(!model.trim().is_empty(), "model must not be empty");
-    let ProviderEndpoint { base_url, api_key } = endpoint.validate()?;
+    let ProviderEndpoint {
+        base_url,
+        api_key,
+        api,
+    } = endpoint.validate()?;
+    let context_window = windows.get(&model).copied().filter(|tokens| *tokens > 0);
 
     Ok(AgentConfig {
         base_url,
         api_key,
+        api,
         model,
         work_dir,
+        context_window,
     })
 }
 
 impl FileConfig {
-    fn top_level_endpoint(&self) -> Result<ProviderEndpoint> {
-        let base_url = read_env("OPENAI_BASE_URL")?
+    fn top_level_base_url(&self) -> Result<String> {
+        Ok(read_env("OPENAI_BASE_URL")?
             .or_else(|| self.base_url.clone())
-            .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            .unwrap_or_else(|| "https://api.openai.com/v1".into()))
+    }
+
+    fn top_level_endpoint(&self) -> Result<ProviderEndpoint> {
+        let base_url = self.top_level_base_url()?;
         let api_key = match read_env("OPENAI_API_KEY")? {
             Some(key) => key,
             None => resolve_api_key(
@@ -409,7 +493,11 @@ impl FileConfig {
                     .context("set OPENAI_API_KEY or api_key in ~/.yoke/config.toml")?,
             )?,
         };
-        Ok(ProviderEndpoint { base_url, api_key })
+        Ok(ProviderEndpoint {
+            base_url,
+            api_key,
+            api: self.api,
+        })
     }
 }
 
@@ -477,9 +565,9 @@ fn api_key_env_reference(value: &str) -> Result<Option<&str>> {
 
 fn read_api_key_env(name: &str, field: &str) -> Result<String> {
     env::var(name).map_err(|error| match error {
-        env::VarError::NotPresent => anyhow!("set the environment variable named by {field}"),
+        env::VarError::NotPresent => anyhow!("请设置 {field} 引用的环境变量。"),
         env::VarError::NotUnicode(_) => {
-            anyhow!("the environment variable named by {field} must be valid Unicode")
+            anyhow!("{field} 引用的环境变量必须是有效的 Unicode。")
         }
     })
 }
@@ -613,11 +701,13 @@ mod tests {
             model = "default"
             base_url = "https://first.example"
             api_key = "first-key"
+            context_windows = { choice = 32000 }
 
             [providers.second]
             models = ["choice"]
             base_url = "https://second.example"
             api_key = "second-key"
+            context_windows = { choice = 64000 }
             "#,
         )
         .unwrap();
@@ -626,6 +716,7 @@ mod tests {
         assert_eq!(config.model, "choice");
         assert_eq!(config.base_url, "https://second.example");
         assert_eq!(config.api_key, "second-key");
+        assert_eq!(config.context_window, Some(64_000));
     }
 
     #[test]
@@ -653,9 +744,11 @@ mod tests {
         let provider = ProviderConfig {
             model: None,
             models: Vec::new(),
+            context_windows: Default::default(),
             base_url: String::new(),
             api_key: None,
             api_key_env: Some(fake_key.into()),
+            api: Default::default(),
         };
 
         let error = provider.resolve_api_key().unwrap_err();

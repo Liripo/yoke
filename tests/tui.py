@@ -140,7 +140,7 @@ def exercise_terminal_defaults(tmux, binary, root):
         with VERIFY["responses_server"](cli.requests, cli) as endpoint:
             cli.legacy_config(endpoint)
             terminal.start()
-            terminal.expect("legacy-model · medium", absent="目录访问")
+            terminal.expect("legacy-model", absent="目录访问")
             terminal.expect("Workspace", absent="Ask for approval")
             cli.tool_call = {"name": "shell", "arguments": {
                 "command": "touch ../outside-default.txt", "sandbox_permissions": "require_escalated",
@@ -176,7 +176,7 @@ def exercise_terminal_defaults(tmux, binary, root):
             terminal.expect("› 信任并继续")
             terminal.key("Enter")
             terminal.expect("Ask for approval", absent="目录访问")
-            terminal.expect("legacy-model · medium")
+            terminal.expect("legacy-model")
             config = cli.config.read_text(encoding="utf-8")
             require(f'[projects."{repository.resolve()}"]' in config and 'trust_level = "trusted"' in config,
                     "trust confirmation did not persist the repository root")
@@ -278,7 +278,7 @@ def exercise_mouse_selection(terminal, cli, endpoint):
         terminal.expect(f"› 中文x{copied}后续")
 
         model_id = "legacy-model"
-        lines = terminal.expect(f"{model_id} · medium").splitlines()
+        lines = terminal.expect(f"{model_id}").splitlines()
         column = lines[-1].index(model_id) + 1
         terminal.drag(len(lines), column, column + len(model_id))
         terminal.expect_clipboard(model_id)
@@ -311,7 +311,7 @@ def exercise_approval_modes(tmux, binary, root):
             configure_project_trust(cli, cli.cwd, "trusted")
             terminal.start()
             terminal.expect("试试：梳理这个项目")
-            terminal.expect("legacy-model · medium", absent="思考 中")
+            terminal.expect("legacy-model", absent="思考 中")
 
             marker = "session-approved.txt"
             build = cli.cwd / "target"
@@ -342,12 +342,20 @@ def exercise_approval_modes(tmux, binary, root):
             require("exited" not in cli.requests[-1]["tool_results"], "the shell did not enforce the configured restrictions")
 
             terminal.submit("/effort")
-            terminal.expect("› medium  当前", absent="由服务决定")
+            terminal.expect("当前模型没有可选的思考档位。", absent="legacy-model ·")
+            terminal.submit("/models gpt-5.4")
+            terminal.expect("gpt-5.4 · Default")
+            terminal.submit("/models gpt-6.2-sol")
+            terminal.expect("gpt-6.2-sol · medium")
+            terminal.submit("/effort")
+            terminal.expect("› medium  当前")
+            terminal.expect("xhigh")
+            terminal.expect("max")
             terminal.key("Down")
             terminal.expect("› high")
             terminal.key("Enter")
-            terminal.expect("思考深度：high")
-            terminal.expect("legacy-model · high")
+            terminal.expect("Reasoning effort: high")
+            terminal.expect("gpt-6.2-sol · high")
 
             for decision, prompt, content in (
                 ("deny", "Reject an outside write", "refused"),
@@ -406,8 +414,8 @@ def exercise_approval_modes(tmux, binary, root):
                         terminal.key("n")
                         terminal.expect_ready(requests=before + 4)
                         terminal.submit("/effort auto")
-                        terminal.expect("用法：/effort [low|medium|high]")
-                        terminal.expect("legacy-model · high")
+                        terminal.expect("用法：/effort [default|low|medium|high|xhigh|max]")
+                        terminal.expect("gpt-6.2-sol · high")
                     else:
                         terminal.expect_ready()
                         require(outside.read_text() == "approved", "approving did not write the outside file")
@@ -416,7 +424,7 @@ def exercise_approval_modes(tmux, binary, root):
             terminal.expect("› 输入消息")
             terminal.submit("/new")
             terminal.expect("试试：梳理这个项目", absent="会话 ")
-            terminal.expect("legacy-model · medium")
+            terminal.expect("legacy-model")
             exercise_escalation(terminal, cli)
             exit_terminal(terminal)
     finally:
@@ -761,7 +769,7 @@ def exercise_model_review(tmux, binary, root):
         try:
             cli.legacy_config(f"http://127.0.0.1:{server.server_port}")
             terminal.start()
-            terminal.expect("legacy-model · medium")
+            terminal.expect("legacy-model")
             terminal.submit("/permissions approve-for-me")
             terminal.expect("权限：Approve for me")
             action = turn("Create ../a.txt with hello",
@@ -1156,7 +1164,7 @@ def select_model(terminal, cli, endpoint):
     terminal.expect(model, absent="fixture-chat-08")
     terminal.key("Enter")
     terminal.expect(f"模型：{model} · beta")
-    terminal.expect(f"{model} · medium")
+    terminal.expect(f"{model}")
 
     before = len(cli.requests)
     terminal.submit("Use the selected model")
@@ -1210,15 +1218,15 @@ def exercise_reasoning(terminal, cli, endpoint):
         require(not stale_write.exists(), "a superseded model request ran a tool")
         terminal.expect("会话 14 token")
         terminal.submit("/status")
-        terminal.expect("思考深度：extra_high")
-        terminal.expect("思考设置：medium")
+        terminal.expect("Reasoning effort: extra_high")
+        terminal.expect("Reasoning effort: extra_high", absent="Selected effort:")
         terminal.expect("会话用量：14 token")
         terminal.expect("输入 10 token")
         terminal.expect("输出 4 token")
         terminal.expect("思考输出 2 token")
         terminal.expect("最近一轮上下文：")
         terminal.run("resize-window", "-x", "44", "-y", "15")
-        screen = terminal.expect("legacy-model · medium", absent="会话 14 token")
+        screen = terminal.expect("legacy-model", absent="会话 14 token")
         footer = screen.splitlines()[-1]
         require("legacy-model" in footer and "14 token" in footer, "the narrow footer lost the model or token count")
         terminal.run("resize-window", "-x", "108", "-y", "30")
@@ -1240,8 +1248,10 @@ def exercise_reasoning(terminal, cli, endpoint):
 
         terminal.start()
         terminal.expect("输入消息")
+        terminal.submit("/models gpt-6.2-sol")
+        terminal.expect("gpt-6.2-sol · medium")
         terminal.submit("/effort high")
-        terminal.expect("legacy-model · high")
+        terminal.expect("gpt-6.2-sol · high")
         terminal.submit("/resume")
         terminal.expect("搜索会话标题或 ID")
         screen = terminal.expect(prompt)
@@ -1251,7 +1261,7 @@ def exercise_reasoning(terminal, cli, endpoint):
         terminal.expect(f"思考\n{text}")
         terminal.expect(f"Yoke\n{REPLY} fixture.rs")
         terminal.expect("会话 14 token")
-        terminal.expect("legacy-model · medium")
+        terminal.expect("legacy-model")
         terminal.expect(VERIFY["PROMPT"])
         cli.reasoning = None
         before = len(cli.requests)
@@ -1456,7 +1466,7 @@ def exercise_turn_trace(tmux, binary, root):
             terminal.expect("› x")
             terminal.key("BSpace")
             terminal.submit("/status")
-            terminal.expect("思考深度：medium", absent="回到最新")
+            terminal.expect("会话用量：", absent="回到最新")
             exit_terminal(terminal)
         except Exception:
             print(terminal.screen)
@@ -1579,7 +1589,7 @@ def cancel_waiting_response(terminal, cli):
             terminal.submit(prompt)
             terminal.expect("Esc 中断")
             require(started.wait(timeout=15), "the model stream did not open")
-            require(efforts == ["medium"], f"expected medium effort in the first request, got {efforts!r}")
+            require(efforts == [None], f"expected the first request to omit the effort override, got {efforts!r}")
             terminal.expect(reasoning)
             terminal.key("Escape")
             terminal.expect("已中断", timeout=8)

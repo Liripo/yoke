@@ -9,29 +9,34 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
 use nsh_core::prelude::JsObject;
 use rig_core::{
-    Model,
     completion::{
-        CompletionRequest, Usage, UsageTotals,
+        CompletionRequest, Reasoning, Usage, UsageTotals,
         message::{
             DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind, Image,
             ImageMediaType, Message, StopReason, ToolResultContent, UserContent,
         },
     },
-    providers::openai::{OpenAIConfig, responses_api::wire::Responses},
     streaming::{Item, StreamEvent},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::ProviderApi;
 use crate::conversation::approvals::ApprovalRelay;
 use crate::conversation::turn_input::TurnInput;
 use crate::permissions::{
     InteractivePermissions, Permissions, ToolApproval, ToolOutcome, ToolPolicy, ToolResult, ToolSet,
 };
 
+mod metrics;
+mod model;
 mod trace;
 
+use metrics::message_tokens;
+pub use metrics::{ContextBreakdown, ContextUsage, TurnMetrics};
+pub(crate) use model::AgentModel;
+pub use model::ModelReasoning;
 use trace::{ResponseTrace, TraceTool};
 pub use trace::{ToolStage, TraceItem, TraceKind};
 
@@ -39,36 +44,23 @@ const MAX_ITERATIONS: usize = 200;
 const PREAMBLE: &str = "You are Yoke, a coding agent. Use the supplied tools to work on the current project. Follow the user's instructions and respect the active permissions. Report refused or failed actions accurately.";
 
 pub struct AgentConfig {
+    pub api: ProviderApi,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
     pub work_dir: PathBuf,
+    pub context_window: Option<u64>,
 }
 
 pub struct Agent {
-    model: Model<Responses>,
+    model: AgentModel,
     tools: ToolSet,
     messages: Vec<Arc<Message>>,
-    reasoning: Option<ReasoningEffort>,
+    message_tokens: u64,
+    context_window: Option<u64>,
+    reasoning: Option<Reasoning>,
     approvals: Option<(String, Arc<ApprovalRelay>)>,
     auto_review: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReasoningEffort {
-    Low,
-    Medium,
-    High,
-}
-
-impl ReasoningEffort {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
 }
 
 pub(crate) struct Attachment {
@@ -83,8 +75,8 @@ pub struct TurnOutcome {
     pub(crate) reported_effort: Option<String>,
     pub tools: Vec<ToolActivity>,
     pub usage: Option<Usage>,
-    pub context_tokens: Option<u64>,
-    pub context_window: Option<u64>,
+    pub context: Option<ContextUsage>,
+    pub metrics: Option<TurnMetrics>,
     pub(crate) follow_ups: Vec<String>,
 }
 
@@ -131,14 +123,15 @@ impl Agent {
         config: AgentConfig,
         permissions: Permissions,
     ) -> Result<Self> {
-        Self::new(config, ToolPolicy::Exec(permissions), None, None)
+        Self::new(config, ToolPolicy::Exec(permissions), None, None, None)
     }
 
     pub(crate) async fn start_interactive(
         config: AgentConfig,
         permissions: InteractivePermissions,
-        reasoning: Option<ReasoningEffort>,
+        reasoning: Option<&str>,
         id: &str,
+        provider_session_key: &str,
         approvals: Arc<ApprovalRelay>,
     ) -> Result<Self> {
         Self::new(
@@ -146,29 +139,25 @@ impl Agent {
             ToolPolicy::Interactive(permissions),
             reasoning,
             Some((id.to_owned(), approvals)),
+            Some(provider_session_key),
         )
     }
 
     fn new(
         config: AgentConfig,
         policy: ToolPolicy,
-        reasoning: Option<ReasoningEffort>,
+        reasoning: Option<&str>,
         approvals: Option<(String, Arc<ApprovalRelay>)>,
+        provider_session_key: Option<&str>,
     ) -> Result<Self> {
         let workspace = config
             .work_dir
             .canonicalize()
             .context("resolve working directory")?;
         ensure!(workspace.is_dir(), "working directory must be a directory");
-        let http = rig_reqwest::reqwest::Client::builder()
-            .redirect(rig_reqwest::reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .context("create model transport")?;
-        let model = OpenAIConfig::new(config.api_key)
-            .with_base_url(config.base_url)
-            .connect(rig_reqwest::ReqwestClient::from(http))
-            .responses(config.model);
+        let model = AgentModel::new(config, provider_session_key)?;
+        let context_window = model.context_window();
+        let reasoning = model.resolve_reasoning(reasoning)?;
         Ok(Self {
             model,
             auto_review: matches!(
@@ -177,6 +166,8 @@ impl Agent {
             ),
             tools: ToolSet::new(policy, workspace).context("open workspace tools")?,
             messages: Vec::new(),
+            message_tokens: 0,
+            context_window,
             reasoning,
             approvals,
         })
@@ -293,15 +284,12 @@ impl Agent {
             None => PREAMBLE.to_owned(),
         };
         let mut totals = UsageTotals::default();
+        let mut metrics = TurnMetrics::default();
         let mut reasoning_parts = Vec::new();
         let mut tools = Vec::new();
         let mut follow_ups = Vec::new();
         let mut reviewer_request = user_request.unwrap_or_default().to_owned();
         let mut trace_index = 0;
-        let mut params = json!({"store": false});
-        if let Some(reasoning) = self.reasoning {
-            params["reasoning"] = json!({"effort": reasoning.as_str()});
-        }
         for iteration in 1..=MAX_ITERATIONS {
             if cancellation.is_cancelled() {
                 return Ok(None);
@@ -331,9 +319,13 @@ impl Agent {
             let request = CompletionRequest::new(last.as_ref().clone())
                 .preamble(preamble.as_str())
                 .messages(history.iter().cloned())
-                .tools(definitions.clone())
-                .additional_params(params.clone());
-            let mut stream = self.model.stream(request).map_err(provider_error)?;
+                .tools(definitions.clone());
+            let model_start = Instant::now();
+            let mut first_token = None;
+            let mut stream = self
+                .model
+                .stream(request, self.reasoning)
+                .map_err(provider_error)?;
             let mut trace = ResponseTrace::default();
             let finish = async {
                 if let Some(post) = updates.as_deref_mut() {
@@ -345,6 +337,16 @@ impl Agent {
                     let mut last = None::<Instant>;
                     while let Some(event) = stream.next().await {
                         let Item::Event(event) = event? else { continue };
+                        if first_token.is_none()
+                            && match &event {
+                                StreamEvent::Text { text, .. }
+                                | StreamEvent::Reasoning { text, .. } => !text.is_empty(),
+                                StreamEvent::Arguments { json, .. } => !json.is_empty(),
+                                _ => false,
+                            }
+                        {
+                            first_token = Some(Instant::now());
+                        }
                         trace.push(&event, &mut trace_index, post);
                         if let StreamEvent::Reasoning { text, .. } = event {
                             pending.push_str(&text);
@@ -366,6 +368,7 @@ impl Agent {
                 _ = async { input.expect("enabled steering").wait().await }, if input.is_some() => Sample::Steered,
                 response = tokio::time::timeout(Duration::from_secs(180), finish) => Sample::Response(response),
             };
+            let model_end = Instant::now();
             if let Some(post) = updates.as_deref_mut() {
                 trace.flush(post);
             }
@@ -378,12 +381,12 @@ impl Agent {
                 .context("模型服务回复超时，请重试。")?
                 .map_err(provider_error)?;
             ensure!(!response.stop().is_failure(), "模型服务未能完成回复。");
+            metrics.record_response(model_start, first_token, model_end, &response.usage);
             totals.record(&response.usage);
             let reasoning = response.reasoning();
             if !reasoning.trim().is_empty() {
                 reasoning_parts.push(reasoning);
             }
-            let context_tokens = response.usage.context_tokens();
             let message = response.message().context("模型服务返回空回复")?;
             messages.push(Arc::new(message));
 
@@ -449,7 +452,11 @@ impl Agent {
                 {
                     ToolResult::error("Incomplete tool arguments. Submit a complete call.")
                 } else {
+                    let mut running_since = None;
                     let mut progress = |stage| {
+                        if stage == ToolStage::Running {
+                            running_since.get_or_insert_with(Instant::now);
+                        }
                         if let (Some(post), Some(entry)) =
                             (updates.as_deref_mut(), trace_entry.as_mut())
                         {
@@ -459,7 +466,8 @@ impl Agent {
                             post(TurnUpdate::Trace(entry.clone()));
                         }
                     };
-                    self.tools
+                    let result = self
+                        .tools
                         .call(
                             &tool_name,
                             serde_json::Value::Object(call.function.arguments.clone()),
@@ -467,7 +475,11 @@ impl Agent {
                             &cancellation,
                             &mut progress,
                         )
-                        .await
+                        .await;
+                    if let Some(start) = running_since {
+                        metrics.record_tool(start.elapsed());
+                    }
+                    result
                 };
                 if cancellation.is_cancelled() {
                     return Ok(None);
@@ -509,6 +521,14 @@ impl Agent {
                 if let Some(post) = updates.as_deref_mut() {
                     trace.finish_answer(post);
                 }
+                let context = updates.is_some().then(|| {
+                    self.message_tokens += messages[self.messages.len()..]
+                        .iter()
+                        .map(|message| message_tokens(message))
+                        .sum::<u64>();
+                    ContextBreakdown::measure(&preamble, &definitions, self.message_tokens)
+                        .snapshot(&response.usage, self.context_window)
+                });
                 self.messages = messages;
                 let usage = (totals.tokens.input_tokens.is_some()
                     || totals.tokens.output_tokens.is_some()
@@ -527,8 +547,8 @@ impl Agent {
                         .map(str::to_owned),
                     tools,
                     usage,
-                    context_tokens,
-                    context_window: None,
+                    context,
+                    metrics: updates.is_some().then_some(metrics),
                     follow_ups,
                 }));
             }
@@ -559,7 +579,7 @@ fn tool_target(name: &str, arguments: &Map<String, Value>) -> Option<String> {
 
 fn provider_error(error: rig_core::error::ProviderError) -> anyhow::Error {
     anyhow::anyhow!(
-        "模型服务请求失败（{:?}）。请检查 Provider 配置和 Responses API 支持。",
+        "模型服务请求失败（{:?}）。请检查服务商的连接配置和 API 协议。",
         error.kind()
     )
 }
