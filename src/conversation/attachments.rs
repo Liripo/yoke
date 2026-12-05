@@ -84,7 +84,7 @@ fn read_attachments(
     Ok(Some(attachments))
 }
 
-fn read_file(path: &Path, limit_mb: usize) -> Result<Vec<u8>> {
+pub(super) fn read_file(path: &Path, limit_mb: usize) -> Result<Vec<u8>> {
     let limit = (limit_mb * 1024 * 1024) as u64;
     ensure!(fs::metadata(path)?.is_file(), "请选择普通文件。");
     let mut options = OpenOptions::new();

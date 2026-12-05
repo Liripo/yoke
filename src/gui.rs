@@ -9,6 +9,10 @@ pub fn run() -> Result<()> {
     use desktop::{AppOptions, open_app_window};
     use std::{cell::RefCell, rc::Rc};
 
+    #[cfg(windows)]
+    let _apartment = yoke::notifications::DesktopApartment::initialize()
+        .context("initialize the Yoke desktop runtime")?;
+
     desktop::set_ui_sets(vec![nsh_base::registry(), yoke::registry()]);
     let bundle =
         desktop::Bundle::source(include_str!(concat!(env!("OUT_DIR"), "/yoke-desktop.js")).into());
@@ -28,8 +32,13 @@ pub fn run() -> Result<()> {
             let _ = host.send("reopen", serde_json::Value::Null);
         });
     }
+    let notification_host = options.host.clone();
     application.run(move |app| {
         gpui_kit::init(app);
+        yoke::notifications::install(app, move |id| {
+            let _ =
+                notification_host.send("yoke.notification-press", serde_json::json!({ "id": id }));
+        });
         app.on_window_closed(|app, _| {
             if app.windows().is_empty() {
                 app.quit();

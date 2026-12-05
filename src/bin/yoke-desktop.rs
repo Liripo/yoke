@@ -11,9 +11,7 @@ struct Cli {}
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    if std::env::args_os().nth(1).as_deref() == Some(workbench_appcontainer::FLAG.as_ref()) {
-        std::process::exit(workbench_appcontainer::launch());
-    }
+    yoke::dispatch_windows_sandbox_helper();
 
     Cli::parse();
     match run() {

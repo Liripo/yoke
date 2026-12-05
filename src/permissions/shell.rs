@@ -273,6 +273,8 @@ fn likely_sandbox_denial(output: &str) -> bool {
         "permission denied",
         "read-only file system",
         "access is denied",
+        "拒绝访问",
+        "拒絕存取",
     ]
     .iter()
     .any(|message| lower.contains(message))
@@ -355,6 +357,8 @@ fn run(
             .env("TMPDIR", &scratch)
             .env("TMP", &scratch)
             .env("TEMP", &scratch);
+        #[cfg(windows)]
+        command.env("LOCALAPPDATA", &scratch);
         let child = spawn_scoped(workspace, &scratch, policy, command)
             .context("Could not start the workspace sandbox")?;
         return capture(child, started + timeout, cancellation);
@@ -404,9 +408,10 @@ fn shell_command(line: &str) -> Result<Command> {
             .env_clear()
             .env("SystemRoot", &root)
             .env("PATH", &bin);
-        command
-            .args(["/d", "/s", "/c"])
-            .raw_arg(format!("\"{line}\""));
+        // Group initialization so a false IF never swallows the user command.
+        command.args(["/d", "/s", "/c"]).raw_arg(format!(
+            r#""(if defined TEMP if not exist "%TEMP%\" mkdir "%TEMP%")&{line}""#
+        ));
         Ok(command)
     }
     #[cfg(not(windows))]
@@ -551,55 +556,25 @@ fn spawn_scoped(
     policy: ShellPolicy,
     command: Command,
 ) -> io::Result<Child> {
-    use std::os::windows::process::CommandExt;
-    use workbench_appcontainer::{FLAG, Policy};
+    use crate::windows_sandbox::{self, Policy};
 
-    fn plain_path(path: &Path) -> io::Result<String> {
-        let path = path
-            .to_str()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Path is not Unicode."))?;
-        Ok(if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{share}")
-        } else {
-            path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
-        })
-    }
-
-    let (read, write) = if policy == ShellPolicy::ReadOnly {
-        (vec![plain_path(workspace)?], vec![plain_path(scratch)?])
-    } else {
-        (Vec::new(), vec![plain_path(workspace)?])
-    };
     let policy = Policy {
-        read,
-        write,
+        read: if policy == ShellPolicy::ReadOnly {
+            vec![workspace.to_owned()]
+        } else {
+            Vec::new()
+        },
+        write: if policy == ShellPolicy::ReadOnly {
+            vec![scratch.to_owned()]
+        } else {
+            vec![workspace.to_owned()]
+        },
         deny: protected_workspace_paths(workspace)?
-            .iter()
-            .map(|(path, _)| plain_path(path))
-            .collect::<io::Result<_>>()?,
-        ..Policy::default()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect(),
     };
-    let mut launcher = Command::new(std::env::current_exe()?);
-    launcher.env_clear().envs(
-        command
-            .get_envs()
-            .filter_map(|(key, value)| Some((key, value?))),
-    );
-    launcher
-        .current_dir(workspace)
-        .arg(FLAG)
-        .arg(policy.encoded());
-    // cmd has different quoting rules from the Windows C argument parser.
-    let line = command
-        .get_args()
-        .map(|arg| arg.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
-    launcher.raw_arg(format!(
-        "\"{}\" {line}",
-        command.get_program().to_string_lossy()
-    ));
-    spawn_owned(launcher)
+    spawn_owned(windows_sandbox::command(policy, command)?)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -612,6 +587,11 @@ fn spawn_scoped(_: &Path, _: &Path, _: ShellPolicy, _: Command) -> io::Result<Ch
 
 fn spawn_owned(mut command: Command) -> io::Result<Child> {
     rig_tools::process::detach(&mut command);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -680,7 +660,7 @@ fn output_reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle
             let _ = io::copy(&mut pipe, &mut io::sink());
         }
         output.truncate(LIMIT);
-        let mut text = String::from_utf8_lossy(&output).into_owned();
+        let mut text = decode_output(&output);
         if truncated {
             text.push_str("\n[output truncated]");
         }
@@ -697,4 +677,88 @@ fn finish_output(reader: thread::JoinHandle<String>) -> String {
         thread::sleep(Duration::from_millis(10));
     }
     reader.join().unwrap_or_default()
+}
+
+// Windows builtins write the OEM code page to redirected pipes. Prefer UTF-8
+// (used by most development tools), then decode the system OEM page.
+fn decode_output(output: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(output) {
+        return text.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{GetOEMCP, MultiByteToWideChar};
+        let mut wide = vec![0u16; output.len()];
+        // SAFETY: both buffers have the specified lengths; neither is retained.
+        let count = unsafe {
+            MultiByteToWideChar(
+                GetOEMCP(),
+                0,
+                output.as_ptr(),
+                output.len() as i32,
+                wide.as_mut_ptr(),
+                wide.len() as i32,
+            )
+        };
+        if count > 0 {
+            return String::from_utf16_lossy(&wide[..count as usize]);
+        }
+    }
+    String::from_utf8_lossy(output).into_owned()
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn full_access_shell_runs_dir_and_preserves_exit_status_without_temp() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("listed.txt"), "fixture").unwrap();
+        let cancellation = CancellationToken::new();
+        let (output, success) = run(
+            workspace.path(),
+            ShellPolicy::FullAccess,
+            "dir /b",
+            Duration::from_secs(5),
+            &cancellation,
+        )
+        .unwrap();
+        assert!(success, "{output}");
+        assert_eq!(output.trim(), "listed.txt");
+        let (output, success) = run(
+            workspace.path(),
+            ShellPolicy::FullAccess,
+            "echo stdout&echo stderr 1>&2&exit /b 7",
+            Duration::from_secs(5),
+            &cancellation,
+        )
+        .unwrap();
+        assert!(!success);
+        assert!(output.contains("stdout"), "{output}");
+        assert!(output.contains("stderr"), "{output}");
+        assert!(output.contains("Some(7)"), "{output}");
+    }
+
+    #[test]
+    fn windows_shell_runs_dir_with_existing_and_new_temp_directories() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("listed.txt"), "fixture").unwrap();
+        for temp in [
+            workspace.path().to_owned(),
+            workspace.path().join("new-temp"),
+        ] {
+            let mut command = shell_command("dir /b").unwrap();
+            command.current_dir(workspace.path()).env("TEMP", &temp);
+            let (output, success) = capture(
+                spawn_owned(command).unwrap(),
+                Instant::now() + Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            assert!(success, "{output}");
+            assert!(output.lines().any(|line| line == "listed.txt"), "{output}");
+            assert!(temp.is_dir());
+        }
+    }
 }

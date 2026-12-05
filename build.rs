@@ -36,6 +36,14 @@ fn bundle_gui(output: &std::path::Path) -> Result<(), Box<dyn std::error::Error>
                 name: "setAppIcon".into(),
                 kind: ExportKind::Function,
             },
+            ExportDescription {
+                name: "notifyTurnComplete".into(),
+                kind: ExportKind::Function,
+            },
+            ExportDescription {
+                name: "reportProgramStatus".into(),
+                kind: ExportKind::Function,
+            },
         ],
         declarations: String::new(),
         reexported_values: Vec::new(),

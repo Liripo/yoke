@@ -1,8 +1,8 @@
-import { batch, cleanup, Clipboard, computed, effect, host, keymap, LayoutAnimation, List, mount, openUrl, platform, reduceMotion, Scroll, setColorScheme, signal, Storage, Text, View } from "nsh";
-import type { InputRef, ListRef, ViewRef } from "nsh";
+import { batch, cleanup, Clipboard, computed, effect, host, Image, keymap, LayoutAnimation, List, mount, openUrl, platform, reduceMotion, Scroll, setColorScheme, signal, Storage, Text, View } from "nsh";
+import type { InputRef, ListRef, PasteEvent, ViewRef } from "nsh";
 import { Command, ResizablePanel, ResizablePanelGroup } from "nsh/base";
 import { Application, Window } from "nsh/desktop";
-import { Conversation, setAppIcon } from "yoke/native";
+import { Conversation, notifyTurnComplete, setAppIcon } from "yoke/native";
 
 import { ChatHeader } from "./ChatHeader";
 import { ContextButton } from "./ContextButton";
@@ -41,6 +41,7 @@ const independentChatValue = "independent-chat";
 const minConversationWidth = 320;
 const minWorkspaceWidth = 320;
 const maxWorkspaceWidth = 880;
+const pastedImageReadLimit = 128 * 1024 * 1024;
 type Session = Awaited<ReturnType<Conversation["listSessions"]>>[number];
 type RecentSession = Awaited<ReturnType<Conversation["listRecentSessions"]>>[number];
 type Project = ReturnType<Conversation["project"]>;
@@ -112,6 +113,40 @@ function errorMessage(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function imageAttachment(file: Attachment) {
+  return /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name) || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.path);
+}
+
+function attachmentImageUrl(path: string) {
+  const windowsPath = /^[a-z]:[\\/]|^\\\\/i.test(path);
+  const normalized = (windowsPath ? path.replace(/\\/g, "/") : path)
+    .replace(/^\/\/\?\/UNC\//i, "//").replace(/^\/\/\?\//, "");
+  const encoded = normalized.split("/").map((part, index) =>
+    index === 0 && /^[a-z]:$/i.test(part) ? part : encodeURIComponent(part),
+  ).join("/");
+  return normalized.startsWith("//") ? `file:${encoded}` : `file://${encoded.startsWith("/") ? "" : "/"}${encoded}`;
+}
+
+function AttachmentPreview(props: { file: Attachment }) {
+  const loaded = signal(false);
+  const failed = signal(false);
+  return (
+    <View testID="attachment-preview" class="shrink-0 items-center justify-center overflow-hidden rounded-md"
+      style={{ width: 52, height: 52, backgroundColor: desktopColors.paper, borderWidth: 1, borderColor: desktopColors.rule }}>
+      <If when={!failed()} else={<Icon icon={File} size={18} tint="muted-foreground" />}>
+        <Image
+          testID={loaded() ? "attachment-preview-loaded" : "attachment-preview-image"}
+          accessibilityLabel={`图片附件：${props.file.name}`}
+          src={attachmentImageUrl(props.file.path)}
+          style={{ width: 50, height: 50, objectFit: "contain" }}
+          onLoad={() => loaded.set(true)}
+          onError={() => failed.set(true)}
+        />
+      </If>
+    </View>
+  );
+}
+
 function Chat() {
   let conversation = new Conversation(undefined, undefined, {});
 
@@ -148,7 +183,16 @@ function Chat() {
     reply: message.reply?.slice(0, 500) ?? "本轮已中断",
   })));
   const draft = signal(emptyDraft);
+  const pendingImagePastes = signal(0);
+  let imagePasteQueue: Promise<void> = Promise.resolve();
   const composerFocused = signal(false);
+  const composerComposing = signal(false);
+  const composerSelection = signal({ start: 0, end: 0 });
+  const recalledSelection = signal<{ start: number; end?: number } | undefined>(undefined);
+  const promptHistoryIndex = signal<number | undefined>(undefined);
+  let promptHistory: string[] = [];
+  try { promptHistory = Conversation.promptHistory(); } catch {}
+  let submittedPrompts = [...promptHistory];
   const drafts = new Map<string, Map<string | undefined, Draft>>();
   const activity = signal<Activity>({ kind: "switching-project" });
   const notice = signal<Notice | undefined>(undefined);
@@ -173,6 +217,8 @@ function Chat() {
   const selectedEffort = signal<string | undefined>(undefined);
   let refreshId = 0;
   let recentRefreshId = 0;
+  let notificationNavigationRevision = 0;
+  let attachmentImportRevision = 0;
   let composer: InputRef | undefined;
   let transcript: ListRef | undefined;
   let denyButton: ViewRef | undefined;
@@ -189,6 +235,7 @@ function Chat() {
     "新建聊天"
   );
   const busy = () => activity().kind !== "idle";
+  const canEditDraft = () => ["idle", "sending", "stopping"].includes(activity().kind);
   const runningTurn = () => {
     const turn = activity();
     return turn.kind === "sending" || turn.kind === "stopping" ? turn : undefined;
@@ -371,7 +418,7 @@ function Chat() {
     const current = currentModel();
     return current ? modelLabel(current) : "未选择";
   };
-  const canSend = () => !busy() && !editingModel() && !!draft().text.trim();
+  const canSend = () => !busy() && !editingModel() && pendingImagePastes() === 0 && (!!draft().text.trim() || draft().files.length > 0);
   const noticeText = (current: Notice) =>
     current.kind === "error" ? current.message : "已停止，草稿已恢复。";
 
@@ -393,15 +440,29 @@ function Chat() {
   function restoreDraft(id?: string) {
     const path = draftScope();
     const projectDrafts = drafts.get(path);
+    promptHistoryIndex.set(undefined);
+    recalledSelection.set(undefined);
     draft.set(projectDrafts?.get(id) ?? emptyDraft);
     projectDrafts?.delete(id);
   }
 
+  function invalidateImagePastes() {
+    attachmentImportRevision += 1;
+    pendingImagePastes.set(0);
+    imagePasteQueue = Promise.resolve();
+  }
+
   function showSession(id: string | undefined, exchanges: Message[], context?: Message["context"]) {
+    notificationNavigationRevision += 1;
+    invalidateImagePastes();
     activeId.set(id);
     workspaceFile.set(undefined);
     workspaceUrl.set(undefined);
     messages.set(exchanges);
+    try { promptHistory = Conversation.promptHistory(); } catch {}
+    const sessionPrompts = exchanges.map(({ prompt }) => prompt);
+    const inSession = new Set(sessionPrompts);
+    submittedPrompts = [...promptHistory.filter((prompt) => !inSession.has(prompt)), ...sessionPrompts].slice(-100);
     compactedContext.set(context);
     compactionFeedback.set("");
     openProcesses.set(new Set());
@@ -419,6 +480,8 @@ function Chat() {
   }
 
   function activateConversation(next: Conversation, independent: boolean, sessionId?: string, opened?: Awaited<ReturnType<Conversation["openSession"]>>) {
+    notificationNavigationRevision += 1;
+    invalidateImagePastes();
     rememberDraft();
     refreshId += 1;
     conversation = next;
@@ -708,33 +771,209 @@ function Chat() {
     }
   }
 
+  function discardPastedImages(paths: string[], owner = conversation) {
+    if (paths.length) void owner.discardPastedImages(paths).catch(() => {});
+  }
+
+  async function pasteImages(event: PasteEvent) {
+    if (!canEditDraft() || editingModel()) return;
+    const imageFile = (file: { name: string; type: string }) =>
+      file.type.startsWith("image/") || /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name);
+    const files = event.files.filter(imageFile);
+    const oversized = event.tooLarge.some(imageFile);
+    // File-manager pastes carry URLs. Plain pasted text is only a candidate
+    // when the entire payload can be an absolute image path; Rust validates it.
+    const text = event.text.trim();
+    const pathCandidate = event.uris.length ? event.uris.join("\n")
+      : /^["']?(?:file:\/\/|[a-z]:[\\/]|\\\\|\/)/i.test(text)
+        && /\.(png|jpe?g|gif|webp|bmp)["']?$/i.test(text) ? event.text : "";
+    if (!files.length && !pathCandidate) {
+      if (oversized) notice.set({ kind: "error", message: "图片数据超过 128 MiB，无法粘贴。" });
+      return;
+    }
+
+    const owner = conversation;
+    const revision = attachmentImportRevision;
+    const beforeText = draft().text;
+    const selection = composerSelection();
+    const insertedText = event.text.replace(/\r\n?/g, "\n");
+    batch(() => {
+      notice.set(undefined);
+      pendingImagePastes.update((count) => count + 1);
+    });
+    // Queue snapshots in paste order, without blocking the next draft while a
+    // model is running. Navigation invalidates old jobs, not another paste.
+    const work = imagePasteQueue.then(async () => {
+      const imported: Attachment[] = [];
+      let failure = oversized ? "图片数据超过 128 MiB，无法粘贴。" : "";
+      let convertedPaths = false;
+      try {
+        if (owner !== conversation || revision !== attachmentImportRevision) return;
+        if (files.length) {
+          for (const file of files) {
+            imported.push(await owner.importPastedImage(new Uint8Array(await file.arrayBuffer())));
+          }
+        } else {
+          imported.push(...await owner.importPastedImagePaths(pathCandidate));
+          convertedPaths = imported.length > 0;
+        }
+      } catch (error: unknown) {
+        failure = `无法粘贴图片。 ${errorMessage(error)}`;
+      } finally {
+        if (owner !== conversation || revision !== attachmentImportRevision) {
+          discardPastedImages(imported.map((file) => file.path), owner);
+        } else {
+          batch(() => {
+            if (imported.length) {
+              draft.update((current) => {
+                const byPath = new Map(current.files.map((file) => [file.path, file]));
+                for (const file of imported) byPath.set(file.path, file);
+                // Native paste inserts text once. Remove only the unchanged
+                // image-path span; edits made after it remain in the draft.
+                let pastedStart = selection.start;
+                let pastedEnd = pastedStart + insertedText.length;
+                let replaced = beforeText.slice(selection.start, selection.end);
+                let removePathText = convertedPaths && !!insertedText
+                  && current.text.slice(0, pastedStart) === beforeText.slice(0, pastedStart)
+                  && current.text.slice(pastedStart, pastedEnd) === insertedText;
+                if (convertedPaths && insertedText && !removePathText) {
+                  // A prior queued image may already have removed its own path.
+                  // Only a unique, unchanged payload identifies this paste safely.
+                  const start = current.text.indexOf(insertedText);
+                  if (start >= 0 && current.text.indexOf(insertedText, start + 1) < 0) {
+                    pastedStart = start;
+                    pastedEnd = start + insertedText.length;
+                    replaced = "";
+                    removePathText = true;
+                  }
+                }
+                let text = current.text;
+                if (removePathText) {
+                  const delta = replaced.length - insertedText.length;
+                  const shift = (position: number) => position < pastedStart ? position
+                    : position >= pastedEnd ? position + delta : pastedStart + replaced.length;
+                  const cursor = composerSelection();
+                  const adjusted = { start: shift(cursor.start), end: shift(cursor.end) };
+                  composerSelection.set(adjusted);
+                  recalledSelection.set(adjusted);
+                  text = current.text.slice(0, pastedStart) + replaced + current.text.slice(pastedEnd);
+                }
+                return { text, files: Array.from(byPath.values()) };
+              });
+            }
+            if (failure) notice.set({ kind: "error", message: failure });
+            pendingImagePastes.update((count) => Math.max(0, count - 1));
+          });
+        }
+      }
+    });
+    imagePasteQueue = work.catch(() => {});
+    await work;
+  }
+
+  function restorePendingDraft(pending: Draft) {
+    draft.update((current) => {
+      const byPath = new Map(pending.files.map((file) => [file.path, file]));
+      for (const file of current.files) byPath.set(file.path, file);
+      const text = !current.text ? pending.text
+        : !pending.text || current.text === pending.text ? current.text
+          : `${pending.text}\n\n${current.text}`;
+      return { text, files: Array.from(byPath.values()) };
+    });
+  }
+
   function removeAttachment(path: string) {
-    if (busy()) return;
+    if (!canEditDraft()) return;
     draft.update((current) => ({ ...current, files: current.files.filter((file) => file.path !== path) }));
+    discardPastedImages([path]);
     composer?.focus();
   }
 
+  function recallPrompt(by: -1 | 1) {
+    const index = promptHistoryIndex();
+    if (!submittedPrompts.length || (index === undefined && by === 1)) return;
+    const nextIndex = Math.max(0, (index ?? submittedPrompts.length) + by);
+    if (nextIndex === index) return;
+    const text = submittedPrompts[nextIndex] ?? "";
+    batch(() => {
+      promptHistoryIndex.set(nextIndex < submittedPrompts.length ? nextIndex : undefined);
+      draft.update((current) => ({ ...current, text }));
+      composerSelection.set({ start: text.length, end: text.length });
+      recalledSelection.set({ start: text.length });
+    });
+  }
+
+  function rememberPrompt(prompt: string): string | undefined {
+    if (submittedPrompts.at(-1) !== prompt) submittedPrompts = [...submittedPrompts, prompt].slice(-100);
+    try {
+      promptHistory = Conversation.rememberPrompt(prompt);
+    } catch (error: unknown) {
+      if (promptHistory.at(-1) !== prompt) promptHistory = [...promptHistory, prompt].slice(-100);
+      return `无法保存输入历史。 ${errorMessage(error)}`;
+    }
+  }
+
+  async function notifyFinished(sessionId: string | undefined, failed = false) {
+    const main = Window.get("main");
+    if (main?.state()?.focused || Window.get("settings")?.state()?.focused) return;
+    main?.requestAttention();
+    try {
+      await notifyTurnComplete(
+        `yoke-turn-${sessionId ?? `unsaved-${Date.now().toString(36)}`}`,
+        failed ? "Yoke 执行失败" : "Yoke 任务完成",
+        failed ? "本轮执行遇到错误，请返回聊天查看。" : "回复已就绪，请返回聊天查看。",
+      );
+    } catch {
+      // Notification delivery must not change a completed conversation's result.
+    }
+  }
+
+  cleanup(host.on("yoke.notification-press", (data) => {
+    const revision = ++notificationNavigationRevision;
+    Window.get("main")?.focus();
+    const id = typeof data === "object" && data !== null ? (data as { id?: unknown }).id : undefined;
+    if (typeof id !== "string" || !id.startsWith("yoke-turn-") || busy()) return;
+    const sessionId = id.slice("yoke-turn-".length);
+    const owner = conversation;
+    const selectedSession = activeId();
+    if (sessionId === selectedSession) {
+      jumpToTurn(Math.max(0, messages().length - 1));
+      return;
+    }
+    void owner.listRecentSessions().then((recent) => {
+      if (busy() || revision !== notificationNavigationRevision || owner !== conversation || selectedSession !== activeId()) return;
+      const target = recent.find(({ id }) => id === sessionId);
+      if (target) void (target.project ? changeProject(target.project.path, target.id) : openIndependentChat(target.id));
+    }).catch(() => {});
+  }));
+
   async function send(prompt = draft().text) {
-    if (busy() || editingModel() || !prompt.trim()) return;
+    if (busy() || editingModel() || pendingImagePastes() > 0 || (!prompt.trim() && !draft().files.length)) return;
     refreshModelCatalog();
     const selected = model();
     const modelProvider = selected?.route === "explicit" ? selected.option.provider ?? "" : undefined;
     const turnEffort = effort();
+    const owner = conversation;
     const pending = { text: prompt, files: draft().files };
+    const historyWarning = prompt.trim() ? rememberPrompt(prompt) : undefined;
     const displayPrompt = pending.files.length
-      ? `${prompt}\n\n附件：${pending.files.map((file) => file.name).join("、")}`
+      ? [prompt.trim() ? prompt : "", `附件：${pending.files.map((file) => file.name).join("、")}`].filter(Boolean).join("\n\n")
       : prompt;
+    invalidateImagePastes();
     batch(() => {
       activity.set({ kind: "sending", prompt: displayPrompt, approvals: [] });
       streamingTrace.set([]);
+      promptHistoryIndex.set(undefined);
+      recalledSelection.set(undefined);
       draft.set(emptyDraft);
+      warning.set(historyWarning ?? "");
       notice.set(undefined);
       compactionFeedback.set("");
     });
     transcript?.scrollToEnd({ animated: false });
 
     try {
-      const result = await conversation.send(
+      const result = await owner.send(
         prompt,
         selected?.option.model ?? "",
         permission().value,
@@ -773,24 +1012,30 @@ function Chat() {
           metrics: result.metrics, completedAtMs: result.completedAtMs,
         }]);
         if (result.sessionId) activeId.set(result.sessionId);
-        warning.set(result.warning ?? "");
+        warning.set([historyWarning, result.warning].filter(Boolean).join(" · "));
         if (reply == null) {
-          draft.set(pending);
+          restorePendingDraft(pending);
           notice.set({ kind: "stopped" });
         }
         activity.set({ kind: "idle" });
       });
+      if (result.reply != null) {
+        discardPastedImages(pending.files.map((file) => file.path), owner);
+        void notifyFinished(result.sessionId ?? undefined);
+      }
       if (result.reply != null || result.sessionId) {
         void refreshSessions();
         void refreshRecentSessions();
       }
     } catch (error: unknown) {
+      const canceled = activity().kind === "stopping";
       batch(() => {
         streamingTrace.set([]);
-        draft.set(pending);
-        notice.set({ kind: "error", message: `无法发送消息。 ${errorMessage(error)}` });
+        restorePendingDraft(pending);
+        notice.set(canceled ? { kind: "stopped" } : { kind: "error", message: `无法发送消息。 ${errorMessage(error)}` });
         activity.set({ kind: "idle" });
       });
+      if (!canceled) void notifyFinished(activeId(), true);
     }
     composer?.focus();
   }
@@ -946,6 +1191,17 @@ function Chat() {
     if (runningTurn()?.kind === "sending" || activity().kind === "compacting") {
       keymap.bind(desktopShortcuts.stop, stop, { when: "always", overFocused: true });
     }
+  });
+  effect(() => {
+    if (!composerFocused() || busy() || editingModel() || composerPopup() || settingsOpen() || composerComposing()) return;
+    const text = draft().text;
+    const { start, end } = composerSelection();
+    if (start !== end) return;
+    // Keep native movement inside multiline text, and leave an unsent draft intact.
+    if (text && (promptHistoryIndex() === undefined || (end !== 0 && end !== text.length))) return;
+    keymap.bind({ up: () => recallPrompt(-1), down: () => recallPrompt(1) }, {
+      when: "always", overFocused: true, repeat: true,
+    });
   });
   keymap.bind(desktopShortcuts.newChat, () => { void openIndependentChat(); }, { when: "always" });
   keymap.bind(desktopShortcuts.settings, openSettings, { when: "always", overFocused: true });
@@ -1256,22 +1512,43 @@ function Chat() {
               <Scroll horizontal class="shrink-0" contentClass="flex-row items-center gap-2 p-1">
                 <Each of={draft().files} key={(file) => file.path}>
                   {(file) => (
-                    <View class="shrink-0 flex-row items-center gap-2 rounded-(--radius) bg-muted pl-2.5 pr-1 py-1">
-                      <Icon icon={File} size={14} tint="muted-foreground" />
-                      <Text class="max-w-36 truncate text-xs text-foreground">{file().name}</Text>
+                    <View testID="attachment" class={imageAttachment(file())
+                      ? "relative shrink-0"
+                      : "shrink-0 flex-row items-center gap-2 rounded-(--radius) bg-muted pl-2.5 pr-1 py-1"}>
+                      <If when={imageAttachment(file())} else={
+                        <>
+                          <Icon icon={File} size={14} tint="muted-foreground" />
+                          <Text class="max-w-36 truncate text-xs text-foreground">{file().name}</Text>
+                        </>
+                      }>
+                        <AttachmentPreview file={file()} />
+                      </If>
                       <IconButton
                         testID="remove-attachment"
                         accessibilityLabel={`移除附件：${file().name}`}
                         tooltip={`移除 ${file().name}`}
                         icon={X}
                         size="xs"
-                        disabled={busy()}
+                        style={imageAttachment(file()) ? {
+                          position: "absolute", top: 2, right: 2, zIndex: 1,
+                          width: 18, height: 18, borderRadius: 9,
+                          backgroundColor: desktopColors.paper,
+                          borderWidth: 1, borderColor: desktopColors.rule,
+                        } : undefined}
+                        disabled={!canEditDraft()}
                         onPress={() => removeAttachment(file().path)}
                       />
                     </View>
                   )}
                 </Each>
               </Scroll>
+            </If>
+
+            <If when={pendingImagePastes() > 0}>
+              <View class="flex-row items-center gap-2 px-1 py-1">
+                <Spinner side={14} tint="muted-foreground" />
+                <Text class="text-xs text-muted-foreground">正在添加图片…</Text>
+              </View>
             </If>
 
             <Input
@@ -1282,13 +1559,26 @@ function Chat() {
               multiline
               grow={6}
               variant="ghost"
-              readonly={busy()}
+              readonly={!canEditDraft()}
               autoCapitalize="none"
               autoCorrect={false}
               value={draft().text}
-              onChange={({ value }) => draft.update((current) => ({ ...current, text: value }))}
+              selectedRange={recalledSelection()}
+              onChange={({ value }) => batch(() => {
+                promptHistoryIndex.set(undefined);
+                recalledSelection.set(undefined);
+                if (!value) composerSelection.set({ start: 0, end: 0 });
+                draft.update((current) => ({ ...current, text: value }));
+              })}
+              onSelectionChange={({ start, end }) => batch(() => {
+                composerSelection.set({ start, end });
+                recalledSelection.set(undefined);
+              })}
+              onCompositionChange={({ composing }) => composerComposing.set(composing)}
               onFocus={() => composerFocused.set(true)}
               onBlur={() => composerFocused.set(false)}
+              onPaste={(event) => { void pasteImages(event); }}
+              pasteMaxSize={pastedImageReadLimit}
               onSubmit={({ text }) => { void send(text); }}
               placeholder={independentChat() ? "问个问题，或描述你想做的事" : "描述任务，或问一个关于代码的问题"}
               submitBehavior="submit"
@@ -1604,8 +1894,8 @@ function Chat() {
 function Desktop() {
   const open = signal(true);
   const mac = platform.os === "macos";
+  void setAppIcon().catch((error: unknown) => console.warn("设置应用图标失败", error));
   if (mac) {
-    void setAppIcon().catch((error: unknown) => console.warn("设置 Dock 图标失败", error));
     const reopen = () => {
       const window = Window.get("main");
       if (window) window.focus();

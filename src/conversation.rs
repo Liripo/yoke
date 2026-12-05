@@ -3,6 +3,7 @@ mod attachments;
 mod file_picker;
 mod git;
 pub(crate) mod model_cache;
+mod pasted_images;
 mod prompt_history;
 mod sessions;
 pub(crate) mod turn_input;
@@ -184,6 +185,7 @@ pub struct Conversation {
     workspace_directory: Result<Arc<cap_std::fs::Dir>, String>,
     requests: mpsc::Sender<Request>,
     approvals: Arc<ApprovalRelay>,
+    pasted_images: Arc<pasted_images::PastedImages>,
 }
 
 /// Start or resume a chat in an app-managed directory outside the project list.
@@ -258,6 +260,7 @@ impl Conversation {
             workspace_directory,
             requests,
             approvals,
+            pasted_images: pasted_images::shared(),
         })
     }
 
@@ -503,6 +506,94 @@ impl Conversation {
                 Ok(AttachmentFile { path, name })
             })
             .collect()
+    }
+
+    /// Copy an image from the local system clipboard into temporary attachment storage.
+    /// Returns null for non-image clipboards and remote SSH terminals.
+    pub async fn paste_clipboard_image(
+        this: Instance<Self>,
+    ) -> Result<Option<AttachmentFile>, String> {
+        let task = this.with(|conversation| {
+            let images = conversation.pasted_images.clone();
+            conversation
+                .runtime
+                .as_ref()
+                .expect("live conversation")
+                .spawn(async move {
+                    let (send, receive) = oneshot::channel();
+                    tokio::task::spawn_blocking(move || {
+                        let result = images
+                            .read_clipboard()
+                            .map_err(|error| format!("无法读取剪贴板图片。{error:#}"));
+                        // A delayed clipboard owner can outlive the deadline. Never retain
+                        // a newly cached image after its caller has stopped waiting.
+                        if let Err(Ok(Some(image))) = send.send(result) {
+                            let _ = images.discard(vec![image.path]);
+                        }
+                    });
+                    tokio::time::timeout(std::time::Duration::from_secs(5), receive)
+                        .await
+                        .map_err(|_| "读取剪贴板图片超时，请稍后重试。".to_owned())?
+                        .map_err(|_| "无法读取剪贴板图片。读取任务意外结束。".to_owned())?
+                })
+        });
+        task.await
+            .map_err(|error| format!("无法读取剪贴板图片。{error}"))?
+    }
+
+    /// Normalize pasted PNG, JPEG, GIF, WebP or BMP bytes into a temporary PNG attachment.
+    pub async fn import_pasted_image(
+        this: Instance<Self>,
+        bytes: Vec<u8>,
+    ) -> Result<AttachmentFile, String> {
+        let task = this.with(|conversation| {
+            let images = conversation.pasted_images.clone();
+            conversation
+                .runtime
+                .as_ref()
+                .expect("live conversation")
+                .spawn_blocking(move || images.import_encoded(bytes))
+        });
+        task.await
+            .map_err(|error| format!("无法粘贴图片。{error}"))?
+            .map_err(|error| format!("无法粘贴图片。{error:#}"))
+    }
+
+    /// Copy images from an entire paste of absolute image paths or file URLs.
+    /// Returns an empty list for ordinary text; source files are never removed.
+    pub async fn import_pasted_image_paths(
+        this: Instance<Self>,
+        text: String,
+    ) -> Result<Vec<AttachmentFile>, String> {
+        let task = this.with(|conversation| {
+            let images = conversation.pasted_images.clone();
+            conversation
+                .runtime
+                .as_ref()
+                .expect("live conversation")
+                .spawn_blocking(move || images.import_paths(&text))
+        });
+        task.await
+            .map_err(|error| format!("无法粘贴图片。{error}"))?
+            .map_err(|error| format!("无法粘贴图片。{error:#}"))
+    }
+
+    /// Discard only temporary pasted images created by this app; other paths are ignored.
+    pub async fn discard_pasted_images(
+        this: Instance<Self>,
+        paths: Vec<String>,
+    ) -> Result<(), String> {
+        let task = this.with(|conversation| {
+            let images = conversation.pasted_images.clone();
+            conversation
+                .runtime
+                .as_ref()
+                .expect("live conversation")
+                .spawn_blocking(move || images.discard(paths))
+        });
+        task.await
+            .map_err(|error| format!("无法清理粘贴图片。{error}"))?
+            .map_err(|error| format!("无法清理粘贴图片。{error:#}"))
     }
 
     /// The configured model name for the status line. Sending reports configuration errors.
@@ -783,9 +874,15 @@ impl Conversation {
         on_tool: Option<Callback<ToolActivity>>,
         on_trace: Option<Callback<TraceItem>>,
     ) -> Result<TurnResult, String> {
-        if prompt.trim().is_empty() {
-            return Err("请输入消息。".into());
+        let attachments = attachments.unwrap_or_default();
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return Err("请输入消息或添加图片。".into());
         }
+        let prompt = if prompt.trim().is_empty() {
+            "请查看附图。".to_owned()
+        } else {
+            prompt
+        };
         let settings = Settings {
             model: (!model.is_empty()).then_some(model),
             provider,
@@ -799,7 +896,7 @@ impl Conversation {
             display: display_prompt.unwrap_or_else(|| prompt.clone()),
             text: prompt,
             skill,
-            attachments: attachments.unwrap_or_default(),
+            attachments,
             updates,
             input: input.clone(),
         };

@@ -1,6 +1,6 @@
 [package]
 name = "yoke"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "An agent"
 license = "MIT"
@@ -11,6 +11,7 @@ gui = [
     "dep:gpui-kit",
     "dep:nsh-base",
     "dep:nsh-platform-gpui",
+    "windows-sys/Win32_System_Ole",
     "objc2-app-kit/NSOpenPanel",
     "objc2-app-kit/NSSavePanel",
     "objc2-app-kit/NSWorkspace",
@@ -24,9 +25,14 @@ gui = [
 name = "yoke-desktop"
 required-features = ["gui"]
 
+[[test]]
+name = "windows-native-host"
+path = "tests/windows_native_host.rs"
+harness = false
+
 [dependencies]
 anyhow = "1"
-arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control", "image-data"] }
 base64 = "0.22"
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
@@ -34,6 +40,8 @@ clap = { version = "4.5", features = ["derive"] }
 csv = "1"
 futures-util = { version = "0.3", default-features = false }
 globset = "0.4"
+log = "0.4"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 nsh-base = { version = "=0.8.0", default-features = false, optional = true }
 nsh-core = "=0.8.0"
 nsh-platform-tui = { version = "=0.8.0", default-features = false, features = ["js", "run-app"] }
@@ -62,8 +70,10 @@ tree-sitter = "0.25.10"
 tree-sitter-bash = "0.25.1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
-workbench-appcontainer = "=0.7.0"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Globalization", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+# Match Codex's native PSEC SDK; no host ACL mutation or AppContainer fallback.
+mxc-sdk = { git = "https://github.com/microsoft/mxc", rev = "c66201839d63cae2239db5e92f1f1d6076cf5181" }
+tracelogging = "=1.2.3"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 gpui-kit = { version = "=0.11.0", default-features = false, features = ["gpui-fast"], optional = true }

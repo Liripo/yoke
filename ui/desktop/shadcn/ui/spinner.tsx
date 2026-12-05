@@ -4,7 +4,7 @@
 import type { StyleProp, ViewStyle } from "nsh";
 import { reduceMotion, split, View } from "nsh";
 
-import { alpha, control, iconSize } from "../theme";
+import { alpha, control, iconSize, resolveColor } from "../theme";
 
 /** A spinner's size, on the theme's icon tiers: the ring's side is `iconSize`'s `sm`, `md` or
  * `lg` (12 / 16 / 20 points with a pointer, 16 / 20 / 24 on a touch screen). */
@@ -17,7 +17,7 @@ export interface SpinnerProps {
   size?: SpinnerSize;
   /** The ring's side in points, for a place that needs an exact size over the scale's. */
   side?: number;
-  /** The moving arc's color (the theme's text, a tone); the ring behind it follows the `spinner`
+  /** The moving arc's CSS color or theme token; the ring behind it follows the `spinner`
    * recipe's `trackOpacity`: an arc at that much of the tone where the theme states one, and an arc
    * alone where it states `0`. */
   tint: string;
@@ -72,13 +72,14 @@ function grooveColor(tint: string): string {
 
 /** The ring: `side` across, its top arc in `tint`, turning unless motion is reduced. */
 function spinnerRing(side: () => number, stroke: () => number, tint: string): ViewStyle {
+  const color = resolveColor(tint) ?? "transparent";
   return {
     width: side(),
     height: side(),
     borderRadius: side() / 2,
     borderWidth: stroke(),
-    borderColor: grooveColor(tint),
-    borderTopColor: tint,
+    borderColor: grooveColor(color),
+    borderTopColor: color,
     animationName: reduceMotion() ? undefined : "spin",
     animationDuration: TURN_MS,
     animationTimingFunction: "linear",

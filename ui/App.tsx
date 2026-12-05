@@ -2,7 +2,7 @@ import { batch, cleanup, Clipboard, computed, effect, host, keymap, mount, Scrol
 import type { GestureResponderEvent, Point, ScrollEvent, ScrollRef, ViewRef } from "nsh";
 import { Button, Command, Dialog, Editor, Input, TextView } from "nsh/base";
 import type { CommandItem, CommandRef, EditorPosition, EditorRef } from "nsh/base";
-import { Conversation } from "yoke/native";
+import { Conversation, reportProgramStatus } from "yoke/native";
 
 const theme = {
   cssVars: {
@@ -54,6 +54,9 @@ type Status =
   | { kind: "sending" | "stopping"; prompt: string; permission: ActivePermission }
   | { kind: "notice"; tone: "neutral" | "warning" | "error"; message: string };
 type TurnResult = Awaited<ReturnType<Conversation["send"]>>;
+type Attachment = Awaited<ReturnType<Conversation["selectAttachmentFiles"]>>[number];
+
+
 type TraceItem = TurnResult["trace"][number];
 type TraceTool = NonNullable<TraceItem["tool"]>;
 type Entry =
@@ -159,7 +162,12 @@ const commands = [
   { name: "/effort", args: "[档位]", description: "选择思考深度" },
   { name: "/permissions", args: "[模式]", description: "选择工具权限" },
 ];
-const help = commands.map(({ name, args, description }) => [name, args, description].filter(Boolean).join("  ")).join("\n");
+const help = [
+  ...commands.map(({ name, args, description }) => [name, args, description].filter(Boolean).join("  ")),
+  "",
+  "图片：Ctrl+V 粘贴，Alt+V 直接读取本机剪贴板；也可粘贴图片文件路径。",
+  "空输入框按 Backspace 移除最后一张图片。",
+].join("\n");
 
 const terminalColumnWidth = 8;
 const terminalRowHeight = 16;
@@ -467,6 +475,7 @@ function Composer(props: {
           ref={(ref) => { editor = ref; props.editorRef(ref); }}
           autoFocus
           accessibilityLabel="消息"
+          testID="composer"
           defaultValue={props.value}
           onChange={({ value }) => props.onEdit(value)}
           onFocus={() => props.onFocusChange(true)}
@@ -682,6 +691,9 @@ function Chat() {
   const conversation = new Conversation();
   const directory = Conversation.workingDirectory();
   const draft = signal("");
+  const draftImages = signal<Attachment[]>([]);
+  const pastingImages = signal(0);
+  let sendingImages: readonly Attachment[] = [];
   const caret = signal<number | undefined>(0);
   const dismissedCompletion = signal<number | "command" | undefined>(undefined);
   const skillSearch = signal("");
@@ -691,6 +703,7 @@ function Chat() {
   const draftHint = signal<string | undefined>(undefined);
   const detailRevision = signal(0);
   const status = signal<Status>({ kind: "ready" });
+  reportProgramStatus("idle");
   let promptHistory: string[] = [];
   try {
     promptHistory = Conversation.promptHistory();
@@ -892,6 +905,156 @@ function Chat() {
     composer.insert(text);
     composer.focus();
   });
+  function discardImages(files: readonly Attachment[]) {
+    const retained = new Set([...draftImages(), ...sendingImages].map(({ path }) => path));
+    const paths = files.map(({ path }) => path).filter((path) => !retained.has(path));
+    if (paths.length) void conversation.discardPastedImages(paths).catch(() => {});
+  }
+
+  function appendImages(files: readonly Attachment[]) {
+    draftImages.update((current) => {
+      const known = new Set(current.map(({ path }) => path));
+      const next = [...current];
+      for (const file of files) {
+        if (known.has(file.path)) continue;
+        known.add(file.path);
+        next.push(file);
+      }
+      return next;
+    });
+  }
+
+  function restoreImages(files: readonly Attachment[]) {
+    draftImages.update((current) => {
+      const known = new Set(files.map(({ path }) => path));
+      const next = [...files];
+      for (const file of current) {
+        if (known.has(file.path)) continue;
+        known.add(file.path);
+        next.push(file);
+      }
+      return next;
+    });
+  }
+
+  function removeImage(path: string) {
+    const file = draftImages().find((file) => file.path === path);
+    if (!file) return;
+    draftImages.update((files) => files.filter((file) => file.path !== path));
+    discardImages([file]);
+    composer?.focus();
+  }
+
+  async function pasteImage(imageOnly = false) {
+    if (!composer || locked() || compacting() || pastingImages()) return;
+    if (host.params.systemClipboardImages === false) {
+      if (!imageOnly) composer.run("paste");
+      else composer.run("movePageUp");
+      return;
+    }
+    clearSelection();
+    pastingImages.update((count) => count + 1);
+    try {
+      const image = await conversation.pasteClipboardImage();
+      if (image) {
+        appendImages([image]);
+      } else {
+        // A copied image file can be represented as a path rather than a bitmap.
+        // This native Editor paste command does not pass through src/tui.rs.
+        const text = await Clipboard.readText();
+        const files = await conversation.importPastedImagePaths(text);
+        if (files.length) appendImages(files);
+        else composer.run(imageOnly ? "movePageUp" : "paste");
+      }
+    } catch (error: unknown) {
+      draftHint.set(`无法粘贴图片。 ${error instanceof Error ? error.message : String(error)}`);
+      // Preserve native text paste when the platform image clipboard is unavailable.
+      if (!imageOnly) composer.run("paste");
+    } finally {
+      pastingImages.update((count) => count - 1);
+    }
+  }
+
+  function editorOffset(value: string, position: EditorPosition) {
+    const lines = value.split("\n");
+    if (position.line < 0 || position.line >= lines.length || position.column < 0 || position.column > lines[position.line].length) return;
+    return lines.slice(0, position.line).reduce((offset, line) => offset + line.length + 1, position.column);
+  }
+
+  function editorPosition(value: string, offset: number): EditorPosition {
+    const lines = value.slice(0, offset).split("\n");
+    return { line: lines.length - 1, column: lines.at(-1)?.length ?? 0 };
+  }
+
+  async function importPastedPaths(text: string) {
+    if (!composer || !composerFocused() || locked() || compacting()) return;
+    const editor = composer;
+    try {
+      // Native paste has already inserted this text. Capture its exact span;
+      // remove only that unchanged prefix/span, preserving any text typed after it.
+      const value = await editor.value();
+      const selections = await editor.selections();
+      const selected = selections.length === 1 ? selections[0] : undefined;
+      const caretEnd = selected && selected.anchor.line === selected.head.line
+        && selected.anchor.column === selected.head.column ? editorOffset(value, selected.head) : undefined;
+      const variants = [text, text.replace(/\r\n?/g, "\n")];
+      let pasted = caretEnd === undefined ? undefined : variants
+        .find((candidate) => value.slice(Math.max(0, caretEnd - candidate.length), caretEnd) === candidate);
+      let end = pasted === undefined ? undefined : caretEnd;
+      if (pasted === undefined) {
+        // Typing can reach the native editor before this host callback's first
+        // query. A unique unchanged pasted path still identifies its own span.
+        for (const candidate of variants) {
+          const start = value.indexOf(candidate);
+          if (candidate && start >= 0 && value.indexOf(candidate, start + 1) < 0) {
+            pasted = candidate;
+            end = start + candidate.length;
+            break;
+          }
+        }
+      }
+      // Focus/modal gates keep native search-field pastes out of this handler.
+      if (end === undefined || pasted === undefined) return;
+      const files = await conversation.importPastedImagePaths(text);
+      if (!files.length) return;
+      appendImages(files);
+      const current = await editor.value();
+      if (current.startsWith(value.slice(0, end))) {
+        // Native edits carry the current caret/selection, including newly typed
+        // text after this range. Never replace the full editor value here.
+        editor.edit([{ range: { start: editorPosition(value, end - pasted.length), end: editorPosition(value, end) }, text: "" }]);
+      }
+    } catch (error: unknown) {
+      draftHint.set(`无法添加图片。 ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  let pastedPathsQueue: Promise<void> = Promise.resolve();
+  cleanup(host.on("yoke.composer-paste", (text) => {
+    if (typeof text !== "string" || !composerFocused() || locked() || compacting()) return;
+    pastingImages.update((count) => count + 1);
+    pastedPathsQueue = pastedPathsQueue.then(() => importPastedPaths(text))
+      .catch(() => {})
+      .finally(() => pastingImages.update((count) => count - 1));
+  }));
+
+  effect(() => {
+    if (!composerFocused() || locked() || compacting()) return;
+    keymap.bind({
+      "ctrl+v": () => { void pasteImage(); },
+      "ctrl+shift+v": () => { void pasteImage(); },
+      "alt+v": () => { void pasteImage(true); },
+    }, { when: "always", overFocused: true });
+  });
+
+  effect(() => {
+    if (!composerFocused() || locked() || compacting() || draft() || !draftImages().length || pastingImages()) return;
+    keymap.bind("backspace", () => {
+      const last = draftImages().at(-1);
+      if (last) removeImage(last.path);
+    }, { when: "always", overFocused: true });
+  });
+
   const mention = computed(() => {
     const position = caret();
     if (position === undefined || draft().startsWith("/")) return;
@@ -1281,6 +1444,12 @@ function Chat() {
     }
   }
 
+  effect(() => {
+    const current = status();
+    if (current.kind === "sending") reportProgramStatus(approval() ? "blocked" : "working");
+    else if (current.kind === "stopping") reportProgramStatus("idle");
+  });
+
   function interrupt() {
     const current = status();
     if (current.kind === "sending" && conversation.interrupt()) {
@@ -1548,6 +1717,7 @@ function Chat() {
     const submittedDuringTurn = busy();
     const text = await composer?.value();
     if (text === undefined || locked() || compacting()) return;
+    if (pastingImages()) { draftHint.set("正在读取图片，请稍候再发送。"); return; }
     edit(text);
     if (mention() && selectedChoice()) {
       completeChoice();
@@ -1586,6 +1756,8 @@ function Chat() {
   async function send(prompt: string, submittedDuringTurn = busy()) {
     const line = prompt.trim();
     if (locked() || compacting()) return;
+    if (pastingImages()) { draftHint.set("正在读取图片，请稍候再发送。"); return; }
+    const images = draftImages().slice();
     const skill = /^\/skills\s+(\S+)(?:\s+([\s\S]*))?$/.exec(line);
     const localCommand = line.startsWith("/") && !skill;
     const task = skill ? skill[2] || `使用 ${skill[1]} 技能。` : prompt;
@@ -1597,7 +1769,9 @@ function Chat() {
         return;
       }
       if (!available) {
-        if (line && !localCommand && status().kind === "sending" && submittedDuringTurn) {
+        if (images.length) {
+          draftHint.set("图片已保留，本轮结束后按 Enter 发送。");
+        } else if (line && !localCommand && status().kind === "sending" && submittedDuringTurn) {
           steer(prompt, task, skill?.[1]);
         } else if (line) {
           draftHint.set("本轮结束后按 Enter 提交草稿");
@@ -1605,9 +1779,9 @@ function Chat() {
         return;
       }
     }
-    if (!line) return;
+    if (!line && !images.length) return;
 
-    if (submitted[submitted.length - 1] !== prompt) submitted.push(prompt);
+    if (line && submitted[submitted.length - 1] !== prompt) submitted.push(prompt);
     if (localCommand) {
       batch(() => {
         replaceDraft("");
@@ -1624,16 +1798,22 @@ function Chat() {
     }
 
     const submittedIndex = submitted.length - 1;
-    const historyWarning = rememberPrompt(prompt);
+    const historyWarning = line ? rememberPrompt(prompt) : undefined;
+    const displayPrompt = images.length
+      ? [line ? prompt : "", `附件：${images.map(({ name }) => name).join("、")}`].filter(Boolean).join("\n\n")
+      : prompt;
+    sendingImages = images;
     try {
       const turnPermission = permission();
       const selected = model();
       const turnEffort = effort();
       batch(() => {
         replaceDraft("");
+        draftImages.set([]);
         streamingTrace.set([]);
-        status.set({ kind: "sending", prompt, permission: turnPermission });
+        status.set({ kind: "sending", prompt: displayPrompt, permission: turnPermission });
       });
+      reportProgramStatus("working");
       const { reply, reasoning, reportedEffort: actualEffort, tools, trace, warning, context, usage } = await conversation.send(task, selected?.model ?? "", turnPermission.value, (request: Approval) => {
         if (status().kind === "sending") {
           batch(() => {
@@ -1644,7 +1824,7 @@ function Chat() {
             approvals.update((requests) => [...requests, request]);
           });
         }
-      }, skill?.[1], prompt, selected?.provider ?? undefined, turnEffort === "default" ? undefined : turnEffort, undefined, undefined, undefined, (item) => {
+      }, skill?.[1], displayPrompt, selected?.provider ?? undefined, turnEffort === "default" ? undefined : turnEffort, images.map(({ path }) => path), undefined, undefined, (item) => {
         if (status().kind === "sending") {
           batch(() => {
             streamingTrace.update((previous) => {
@@ -1659,11 +1839,12 @@ function Chat() {
       batch(() => {
         approvals.set([]);
         streamingTrace.set([]);
-        settleEntries({ kind: "message", prompt, reply, reasoning: reasoning ?? undefined, tools, trace, context, usage: usage ?? undefined });
+        settleEntries({ kind: "message", prompt: displayPrompt, reply, reasoning: reasoning ?? undefined, tools, trace, context, usage: usage ?? undefined });
         if (reply == null) {
+          restoreImages(images);
           if (!draft()) {
             replaceDraft(prompt);
-            historyIndex.set(submittedIndex);
+            if (line) historyIndex.set(submittedIndex);
           }
         } else if (selected === model() && turnEffort === effort()) {
           reportedEffort.set(actualEffort ?? undefined);
@@ -1672,19 +1853,26 @@ function Chat() {
         if (reply != null) compactedContext.set(undefined);
         status.set(message ? { kind: "notice", tone: "warning", message } : { kind: "ready" });
       });
+      sendingImages = [];
+      if (reply != null) discardImages(images);
+      reportProgramStatus(reply == null ? "idle" : "done");
     } catch (error: unknown) {
+      reportProgramStatus(status().kind === "stopping" ? "idle" : "error");
       batch(() => {
         const trace = displayedTrace();
         const interrupted: Entry | undefined = trace.some(({ kind }) => kind === "user") ? {
-          kind: "message", prompt, reply: undefined, tools: [], trace,
+          kind: "message", prompt: displayPrompt, reply: undefined, tools: [], trace,
         } : undefined;
         approvals.set([]);
         streamingTrace.set([]);
         settleEntries(interrupted);
+        restoreImages(images);
         if (!draft()) replaceDraft(prompt);
         const message = error instanceof Error ? error.message : String(error);
         status.set({ kind: "notice", tone: "error", message: ["发送失败", message, historyWarning].filter(Boolean).join(" · ") });
       });
+    } finally {
+      sendingImages = [];
     }
   }
 
@@ -1880,6 +2068,25 @@ function Chat() {
                 </View>
               )}
             </Each>
+          </View>
+        </If>
+
+        <If when={draftImages().length > 0 || pastingImages() > 0}>
+          <View class="mx-2 shrink-0 flex-row flex-wrap items-center gap-x-3">
+            <Each of={draftImages()} key={(file) => file.path}>
+              {(file, index) => (
+                <View class="shrink-0 flex-row items-center gap-1">
+                  <Text testID="tui-attachment-marker" class="text-primary">{`[Image #${index() + 1}]`}</Text>
+                  <Button testID="remove-tui-attachment" accessibilityLabel={`移除 Image #${index() + 1}`}
+                    class="shrink-0 px-1 hover:bg-muted focus-visible:bg-muted"
+                    disabled={locked() || compacting()}
+                    onPress={() => removeImage(file().path)}>
+                    <Text class="text-muted-foreground">移除</Text>
+                  </Button>
+                </View>
+              )}
+            </Each>
+            <If when={pastingImages() > 0}><Text class="text-muted-foreground">正在读取图片…</Text></If>
           </View>
         </If>
 

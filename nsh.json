@@ -1,12 +1,13 @@
 {
   "name": "Yoke",
   "id": "dev.yoke.agent",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "nsh": "=0.8.0",
   "icon": "assets/yoke-brand-mark.png",
   "theme": {
     "cssVars": {
       "light": {
+        "brand": "#335C94",
         "picker-search": "#0000000A",
         "composer-prompt": "#8D5900",
         "transcript-prompt": "#EEE9DF",
@@ -14,6 +15,7 @@
         "warning": "#754711"
       },
       "dark": {
+        "brand": "#A9C4F0",
         "picker-search": "#FFFFFF1F",
         "composer-prompt": "#F2D083",
         "transcript-prompt": "#5A5F69",

@@ -62,13 +62,16 @@ struct ExecArgs {
 
 fn main() -> ExitCode {
     #[cfg(windows)]
-    if env::args_os().nth(1).as_deref() == Some(workbench_appcontainer::FLAG.as_ref()) {
-        std::process::exit(workbench_appcontainer::launch());
-    }
+    yoke::dispatch_windows_sandbox_helper();
 
     let cli = Cli::parse();
     let result = match cli.command {
-        Some(Command::Exec(args)) => exec(args),
+        Some(Command::Exec(args)) => {
+            yoke::report_cli_program_status("working");
+            let result = exec(args);
+            yoke::report_cli_program_status(if result.is_ok() { "done" } else { "error" });
+            result
+        }
         None => tui::run(),
     };
     match result {
